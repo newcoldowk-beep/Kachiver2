@@ -170,12 +170,20 @@ ADMIN_ONLY_COMMANDS = {
     "/nunban", "/nmute", "/numute", "/umute", "/unban", "/check",
     "/code", "/kac", "/send", "/seelock", "/glist", "/stats",
     "/broadcast", "/tg", "/stoptg", "/got", "/rngift", "/spwg",
-    "/bid", "/dau", "/de", "/tranharem",
+    "/bid", "/dau", "/de", "/tranharem", "/spwg", "/get", "/giftcode",
+    "/delfw", "/sdelfw", "/guide",
+}
+
+# These management commands are shared by the main admin and database card admins.
+CARD_ADMIN_COMMANDS = {
+    "/add", "/edit", "/edname", "/cll", "/ncll", "/see",
+    "/cad", "/del", "/cardlist",
 }
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 LOG_CHANNEL_ID = os.getenv("LOG_CHANNEL_ID", "@kachilogs")
 CARD_LOG_CHANNEL_ID = "@kachilogs"
+GROUP_ADD_LOG_CHANNEL_ID = "@beyondpoe"
 TIGER_DRAGON_CHANNEL_ID = "@kachilogs"
 CHARACTER_CATCHER_LOGS_USERNAME = "character_catcher_logs"
 
@@ -202,6 +210,7 @@ pending_kachi_transfers = {}
 pending_card_buys = {}
 pending_favorite_words = {}
 pending_group_sends = {}
+pending_guide_updates = set()  # Main admin is waiting to submit the /guide text.
 active_kdic_games = {}  # (chat_id, user_id) -> private dice-game state
 kdic_cooldowns = {}  # user_id -> timestamp of the last completed/cancelled dice game
 
@@ -859,7 +868,7 @@ async def spam_command_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Only Kachi's registered commands are subject to Force Join.
     # Ignore commands intended for other bots and unknown Telegram commands.
     kachi_commands = {
-        "/start", "/pre", "/gift", "/giftgp", "/kc", "/kprofile",
+        "/start", "/guide", "/pre", "/gift", "/giftgp", "/kc", "/kprofile",
         "/khmode", "/resethmode", "/mm", "/kname", "/kachi", "/myre",
         "/kslot", "/kdic", "/kbet", "/ksell",
         "/edit", "/kfav", "/kgift", "/rngift", "/card", "/collection",
@@ -871,14 +880,34 @@ async def spam_command_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/del", "/check", "/de", "/tranharem", "/mute",
         "/ban", "/nban", "/nunban", "/nmute", "/numute", "/umute", "/unban",
     }
+    # Apply the same silent permission gate to every registered management command.
+    kachi_commands.update(ADMIN_ONLY_COMMANDS)
+    kachi_commands.update(CARD_ADMIN_COMMANDS)
     if command not in kachi_commands:
         return
     # Main-admin-only commands must be completely silent for everyone else.
     if command in ADMIN_ONLY_COMMANDS and user.id != ADMIN_ID:
         raise ApplicationHandlerStop
+    # Card-management commands are silent unless sent by the main admin or a
+    # user explicitly marked as a card admin in the database.
+    if command in CARD_ADMIN_COMMANDS and not await _is_card_admin_user(user.id):
+        raise ApplicationHandlerStop
+    if command == "/gift":
+        if not chat or chat.type not in ("group", "supergroup"):
+            raise ApplicationHandlerStop
+        async with db_pool.acquire() as conn:
+            allowed_gift_group = await conn.fetchval(
+                "SELECT value FROM settings WHERE key = 'global_gift_group_id'"
+            )
+        if not allowed_gift_group or str(chat.id) != str(allowed_gift_group):
+            raise ApplicationHandlerStop
     # Force-join is a command gate only. Ordinary messages, callbacks and inline
     # queries are intentionally not blocked by group membership.
-    if not await check_force_join(update, context):
+    is_guide_deep_link = (
+        command == "/start" and chat and chat.type == "private"
+        and len(msg.text.split()) > 1 and msg.text.split()[1].split("@", 1)[0].casefold() == "guide"
+    )
+    if not is_guide_deep_link and not await check_force_join(update, context):
         raise ApplicationHandlerStop
     if command == "/kprofile":
         return
@@ -1178,14 +1207,14 @@ async def gift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     msg = update.effective_message
     if not user or not chat or chat.type not in ("group", "supergroup"):
-        return await _safe_reply_text(msg, "❌ /gift ကို သတ်မှတ်ထားတဲ့ Group ထဲမှာပဲ သုံးနိုင်ပါတယ်။")
+        return
 
     async with db_pool.acquire() as conn:
         configured_group = await conn.fetchval(
             "SELECT value FROM settings WHERE key = 'global_gift_group_id'"
         )
     if not configured_group or str(chat.id) != str(configured_group):
-        return await _safe_reply_text(msg, "❌ ဒီ Group မှာ Global Gift မဖွင့်ထားပါဘူး။")
+        return
 
     await register_user_group(user, chat, context)
     try:
@@ -1368,9 +1397,38 @@ English
 - Use /ktop to view the leaderboard."""
 
 
-@restricted_command
+async def guide_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin-only setup: /guide then send the guide text in the next DM message."""
+    user = update.effective_user
+    chat = update.effective_chat
+    msg = update.effective_message
+    if not user or user.id != ADMIN_ID or not chat or chat.type != "private":
+        return
+    pending_guide_updates.add(user.id)
+    await _safe_reply_text(msg, "အသုံးပြုနည်းစာကို နောက် message အဖြစ် ပို့ပေးပါ။")
 
-@restricted_command
+
+async def guide_text_capture_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Capture the main admin's next DM text as guide content, including slash-led text."""
+    user = update.effective_user
+    chat = update.effective_chat
+    msg = update.effective_message
+    if (not user or user.id != ADMIN_ID or not chat or chat.type != "private"
+            or user.id not in pending_guide_updates or not msg or msg.text is None):
+        return
+    guide_text = msg.text.strip()
+    if not guide_text:
+        return
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('user_guide_text', $1) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            guide_text
+        )
+    pending_guide_updates.discard(user.id)
+    await _safe_reply_text(msg, "✅ အသုံးပြုနည်းစာကို သိမ်းပြီးပါပြီ။ Learn📚 ကိုနှိပ်သူတိုင်း ဒီစာကို မြင်ရပါမယ်။")
+    raise ApplicationHandlerStop
+
 
 @restricted_command
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1384,6 +1442,13 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "UPDATE users SET started_in_pm = TRUE WHERE user_id = $1",
                 user.id
             )
+
+    if chat and chat.type == "private" and context.args and context.args[0].casefold() == "guide":
+        async with db_pool.acquire() as conn:
+            guide_text = await conn.fetchval("SELECT value FROM settings WHERE key = 'user_guide_text'")
+        if guide_text:
+            return await _safe_reply_text(update.effective_message, guide_text)
+        return await _safe_reply_text(update.effective_message, "အသုံးပြုနည်းစာ မထည့်ရသေးပါ။")
 
     if context.args:
         arg_val = context.args[0]
@@ -1686,10 +1751,23 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None,
                "ғᴀsᴛ ᴛᴏ ᴄᴀᴛᴄʜ ᴛʜɪs ᴄʜᴀʀᴀᴄᴛᴇʀ ғᴏʀ ʏᴏᴜʀ ʜᴀʀᴇᴍ\n"
                "ᴜsᴇ /mm ɴᴀᴍᴇ")
     try:
+        bot_username = getattr(context.bot, "username", None)
+        if not bot_username:
+            bot_username = (await context.bot.get_me()).username
+        learn_url = f"https://t.me/{bot_username}?start=guide"
+        spawn_keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("Learn📚", url=learn_url, style="primary")
+        ]])
         if card['type'] == 'photo':
-            msg = await context.bot.send_photo(chat_id, card['file_id'], caption=caption, parse_mode='HTML')
+            msg = await context.bot.send_photo(
+                chat_id, card['file_id'], caption=caption, parse_mode='HTML',
+                reply_markup=spawn_keyboard
+            )
         else:
-            msg = await context.bot.send_video(chat_id, card['file_id'], caption=caption, parse_mode='HTML')
+            msg = await context.bot.send_video(
+                chat_id, card['file_id'], caption=caption, parse_mode='HTML',
+                reply_markup=spawn_keyboard
+            )
     except Exception as e:
         print(f"Could not send character spawn: {e}")
         return None
@@ -1814,9 +1892,12 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         drop = await conn.fetchrow(
                             """SELECT * FROM active_card_drops
                                WHERE chat_id=$1 AND message_id=$2
+                                 AND winner_id IS NULL AND ended=FALSE AND expires_at>$3
                                FOR UPDATE""",
-                            chat.id, pending_id
+                            chat.id, pending_id, now
                         )
+                        if not drop:
+                            pending_catch_targets.pop((chat.id, user.id), None)
                     if not drop:
                         rows = await conn.fetch(
                             """SELECT * FROM active_card_drops
@@ -1829,20 +1910,6 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             (r for r in rows if matches_character_answer(r['card_name'], requested)),
                             None
                         )
-                        # Check a matching already-claimed spawn before falling back to
-                        # another active spawn, so late guessers always see the winner.
-                        if not drop:
-                            claimed_rows = await conn.fetch(
-                                """SELECT * FROM active_card_drops
-                                   WHERE chat_id=$1 AND winner_id IS NOT NULL AND expires_at>$2
-                                   ORDER BY message_id DESC""",
-                                chat.id, now
-                            )
-                            drop = next(
-                                (r for r in claimed_rows
-                                 if matches_character_answer(r['card_name'], requested)),
-                                None
-                            )
                         if not drop and rows:
                             drop = rows[0]
 
@@ -1863,13 +1930,9 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             None
                         )
                         if matched_local is None:
-                            local_claims = [
-                                (mid, d) for mid, d in active_card_drops.items()
-                                if d.get('chat_id') == chat.id and d.get('winner_id') is not None
-                                and d.get('expires_at', 0) > now
-                                and (matches_character_answer(d.get('card', {}).get('name', ''), requested))
-                            ]
-                            matched_local = max(local_claims, key=lambda item: item[0]) if local_claims else local_items[-1]
+                            # If the name does not match a live drop, use only the
+                            # newest live drop for the normal wrong-name response.
+                            matched_local = local_items[-1]
                         mid, local = matched_local
                         c = local['card']
                         drop = {
@@ -1887,25 +1950,6 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         c = local['card']
                         drop = {
                             'chat_id': chat.id, 'message_id': replied_id,
-                            'card_id': str(c.get('card_id') or ''), 'card_name': c.get('name') or '',
-                            'card_type': c.get('type'), 'file_id': c.get('file_id'),
-                            'rarity': c.get('rarity'), 'collection': c.get('collection'),
-                            'expires_at': local.get('expires_at', 0), 'winner_id': local.get('winner_id'),
-                            'winner_name': local.get('winner_name'), 'ended': local.get('ended', False)
-                        }
-                # Also check local completed spawns for the same short-lived drop window.
-                if not drop and replied_id is None:
-                    local_claims = [
-                        (mid, d) for mid, d in active_card_drops.items()
-                        if d.get('chat_id') == chat.id and d.get('winner_id') is not None
-                        and d.get('expires_at', 0) > now
-                        and (matches_character_answer(d.get('card', {}).get('name', ''), requested))
-                    ]
-                    if local_claims:
-                        mid, local = max(local_claims, key=lambda item: item[0])
-                        c = local['card']
-                        drop = {
-                            'chat_id': chat.id, 'message_id': mid,
                             'card_id': str(c.get('card_id') or ''), 'card_name': c.get('name') or '',
                             'card_type': c.get('type'), 'file_id': c.get('file_id'),
                             'rarity': c.get('rarity'), 'collection': c.get('collection'),
@@ -5844,6 +5888,20 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not chat or not msg or not user or user.is_bot:
         return
 
+    if (chat.type == "private" and user.id == ADMIN_ID
+            and user.id in pending_guide_updates and msg.text and not msg.text.startswith("/")):
+        guide_text = msg.text.strip()
+        if not guide_text:
+            return
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('user_guide_text', $1) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                guide_text
+            )
+        pending_guide_updates.discard(user.id)
+        return await _safe_reply_text(msg, "✅ အသုံးပြုနည်းစာကို သိမ်းပြီးပါပြီ။ Learn📚 ကိုနှိပ်သူတိုင်း ဒီစာကို မြင်ရပါမယ်။")
+
     if msg.text and not msg.text.startswith("/"):
         async with db_pool.acquire() as conn:
             edit_session = await conn.fetchrow(
@@ -7514,7 +7572,7 @@ async def group_added_log_handler(update: Update, context: ContextTypes.DEFAULT_
     )
     try:
         await context.bot.send_message(
-            chat_id=CARD_LOG_CHANNEL_ID,
+            chat_id=GROUP_ADD_LOG_CHANNEL_ID,
             text=log_text,
             parse_mode="HTML",
             disable_web_page_preview=True
@@ -7542,7 +7600,7 @@ async def application_error_handler(update: object, context: ContextTypes.DEFAUL
 
 # Accept the same bot commands with either /command or .command prefixes.
 DOT_COMMANDS = {
-    "start": start_cmd, "pre": pre_cmd, "gift": gift_cmd, "giftgp": giftgp_cmd, "kc": check_kc_cmd,
+    "start": start_cmd, "guide": guide_cmd, "pre": pre_cmd, "gift": gift_cmd, "giftgp": giftgp_cmd, "kc": check_kc_cmd,
     "kprofile": kprofile_cmd, "khmode": khmode_cmd, "resethmode": resethmode_cmd,
     "mm": mm_cmd, "kname": kname_cmd, "kachi": kachi_cmd, "myre": myre_cmd,
     "kslot": kslot_cmd, "kdic": kdic_cmd, "kbet": kbet_cmd, "ksell": ksell_cmd,
@@ -7578,6 +7636,17 @@ async def dot_command_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     if f"/{command.casefold()}" in ADMIN_ONLY_COMMANDS and update.effective_user and update.effective_user.id != ADMIN_ID:
         return
+    if f"/{command.casefold()}" in CARD_ADMIN_COMMANDS:
+        if not update.effective_user or not await _is_card_admin_user(update.effective_user.id):
+            return
+    if command.casefold() == "gift":
+        # /gift is intentionally silent outside the one configured group.
+        if not update.effective_chat or update.effective_chat.type not in ("group", "supergroup"):
+            return
+        async with db_pool.acquire() as conn:
+            allowed_gift_group = await conn.fetchval("SELECT value FROM settings WHERE key = 'global_gift_group_id'")
+        if not allowed_gift_group or str(update.effective_chat.id) != str(allowed_gift_group):
+            return
     if not await check_force_join(update, context):
         return
     previous_args = getattr(context, "args", None)
@@ -7856,10 +7925,12 @@ def main():
     )
     app.add_error_handler(application_error_handler)
     app.add_handler(ChatMemberHandler(group_added_log_handler, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.ALL, guide_text_capture_handler), group=-4)
     app.add_handler(MessageHandler(filters.COMMAND, spam_command_gate), group=-2)
 
     # Public User Commands
     app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("guide", guide_cmd))
     app.add_handler(CommandHandler("pre", pre_cmd))
     app.add_handler(CommandHandler("gift", gift_cmd))
     app.add_handler(CommandHandler("giftgp", giftgp_cmd))
