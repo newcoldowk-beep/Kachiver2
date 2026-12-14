@@ -5,6 +5,7 @@ import random
 import re
 import string
 import time
+import traceback
 import datetime
 import html
 import unicodedata
@@ -232,6 +233,16 @@ seen_registered_groups = set()
 daily_active_seen = set()
 daily_active_lock = asyncio.Lock()
 
+def _log_background_task_result(task):
+    """Consume background task exceptions so they are logged, not silently lost."""
+    try:
+        task.result()
+    except asyncio.CancelledError:
+        pass
+    except Exception as exc:
+        print(f"Background task failed: {type(exc).__name__}: {exc}")
+
+
 # Process updates from different users concurrently, while keeping each user's
 # updates ordered. This protects user-scoped in-memory state from same-user races.
 class UserSerialUpdateProcessor(BaseUpdateProcessor):
@@ -256,12 +267,11 @@ class UserSerialUpdateProcessor(BaseUpdateProcessor):
         user = update.effective_user
         chat = update.effective_chat
 
-        # Count unique daily active users across messages, commands and callbacks.
+        # Track daily activity in the background. Database activity tracking
+        # must never hold up a user's command or callback while the DB pool is busy.
         if user is not None and not user.is_bot and db_pool:
-            try:
-                await record_daily_active_user(user.id)
-            except Exception as e:
-                print(f"Daily active user tracking failed: {type(e).__name__}: {e}")
+            task = asyncio.create_task(record_daily_active_user(user.id))
+            task.add_done_callback(_log_background_task_result)
 
         if user is not None:
             owner_key = ("user", user.id)
@@ -275,9 +285,13 @@ class UserSerialUpdateProcessor(BaseUpdateProcessor):
         if message is not None:
             message_text = message.text or message.caption or ""
 
-        # Commands get their own ordered lane so group chatter cannot hold
-        # up a user's /commands. Other updates remain ordered with each other.
-        is_command = update.callback_query is None and message_text.lstrip().startswith("/")
+        # Slash and dot-prefixed commands share a dedicated ordered lane.
+        # Without recognizing dot aliases here, they can queue behind ordinary
+        # group messages from the same user and appear intermittently unresponsive.
+        is_command = (
+            update.callback_query is None
+            and bool(re.match(r"^\s*/[A-Za-z0-9_]+(?:@[A-Za-z0-9_]+)?(?:\s|$)", message_text))
+        )
         lane = "command" if is_command else "other"
         lock_key = (owner_key, lane)
 
@@ -7588,73 +7602,23 @@ async def post_init(app: Application):
 
 
 async def application_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    """Log unexpected handler errors without stopping the polling process."""
+    """Log full handler failures so intermittent command failures can be diagnosed."""
     error = context.error
     update_id = getattr(update, "update_id", "unknown")
+    user = getattr(update, "effective_user", None)
+    chat = getattr(update, "effective_chat", None)
+    message = getattr(update, "effective_message", None)
+    command_text = ""
+    if message is not None:
+        command_text = (message.text or message.caption or "")[:160]
     print(
-        f"⚠️ Unhandled update error (update_id={update_id}): "
+        "⚠️ Unhandled update error "
+        f"(update_id={update_id}, user_id={getattr(user, 'id', None)}, "
+        f"chat_id={getattr(chat, 'id', None)}, text={command_text!r}): "
         f"{type(error).__name__}: {error}"
     )
-
-
-
-# Accept the same bot commands with either /command or .command prefixes.
-DOT_COMMANDS = {
-    "start": start_cmd, "guide": guide_cmd, "pre": pre_cmd, "gift": gift_cmd, "giftgp": giftgp_cmd, "kc": check_kc_cmd,
-    "kprofile": kprofile_cmd, "khmode": khmode_cmd, "resethmode": resethmode_cmd,
-    "mm": mm_cmd, "kname": kname_cmd, "kachi": kachi_cmd, "myre": myre_cmd,
-    "kslot": kslot_cmd, "kdic": kdic_cmd, "kbet": kbet_cmd, "ksell": ksell_cmd,
-    "edit": edit_card_rarity_cmd,
-    "kfav": kfav_cmd, "kgift": kgift_cmd, "rngift": rngift_cmd,
-    "card": card_detail_cmd, "knft": knft_cmd, "collection": collection_cmd, "ktop": ktop_cmd, "dailytop": dailytop_cmd,
-    "kredeem": redeem_code_cmd, "kgtop": kgtop_cmd, "ksearch": ksearch_cmd,
-    "cardlist": cardlist_cmd, "seelock": seelock_cmd,
-    "see": see_cmd, "send": send_group_prompt_cmd, "admin": admin_cmd, "subadmin": subadmin_cmd,
-    "kcreset": kcreset_cmd, "glist": glist_cmd, "stats": stats_cmd,
-    "broadcast": broadcast_cmd, "kac": admin_coin_cmd, "code": create_redeem_code_cmd,
-    "k": reveal_spawn_name, "addadmin": addadmin_cmd, "unadmin": unadmin_cmd, "got": got_card_cmd,
-    "add": add_card_cmd, "edname": edname_cmd, "cll": cll_cmd, "ncll": ncll_cmd, "cad": cad_cmd,
-    "spw": spw_cmd, "tg": tg_start_cmd,
-    "stoptg": tg_stop_cmd, "del": del_card_cmd, "check": check_user_cmd,
-    "mute": mute_cmd, "ban": ban_cmd, "nban": nban_cmd, "nunban": nunban_cmd, "nmute": nmute_cmd, "numute": numute_cmd, "umute": umute_cmd, "unban": unban_cmd,
-}
-
-async def dot_command_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.effective_message
-    if not msg or not msg.text:
-        return
-    match = re.match(r"^\.([A-Za-z0-9_]+)(?:@([A-Za-z0-9_]+))?(?:\s+(.*))?$", msg.text.strip(), re.DOTALL)
-    if not match:
-        return
-    command, target_bot, raw_args = match.groups()
-    if target_bot:
-        me = await context.bot.get_me()
-        if target_bot.casefold() != (me.username or "").casefold():
-            return
-    callback = DOT_COMMANDS.get(command.casefold())
-    if callback is None:
-        return
-    if f"/{command.casefold()}" in ADMIN_ONLY_COMMANDS and update.effective_user and update.effective_user.id != ADMIN_ID:
-        return
-    if f"/{command.casefold()}" in CARD_ADMIN_COMMANDS:
-        if not update.effective_user or not await _is_card_admin_user(update.effective_user.id):
-            return
-    if command.casefold() == "gift":
-        # /gift is intentionally silent outside the one configured group.
-        if not update.effective_chat or update.effective_chat.type not in ("group", "supergroup"):
-            return
-        async with db_pool.acquire() as conn:
-            allowed_gift_group = await conn.fetchval("SELECT value FROM settings WHERE key = 'global_gift_group_id'")
-        if not allowed_gift_group or str(update.effective_chat.id) != str(allowed_gift_group):
-            return
-    if not await check_force_join(update, context):
-        return
-    previous_args = getattr(context, "args", None)
-    context.args = raw_args.split() if raw_args else []
-    try:
-        return await callback(update, context)
-    finally:
-        context.args = previous_args
+    if error is not None:
+        print("".join(traceback.format_exception(type(error), error, error.__traceback__)))
 
 
 
@@ -7884,14 +7848,6 @@ async def giftcode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await conn.execute("UPDATE card_gift_codes SET used_count=used_count+1 WHERE code=$1", code)
     return await _safe_reply_text(msg, f"🎉 <b>Card Gift ရရှိပါပြီ။</b>\n🎴 <b>{html.escape(card['name'])}</b>\n🆔 <code>{html.escape(row['card_id'])}</code>\n🌟 <b>{html.escape(get_rarity_name(card['rarity']))}</b>\n📚 <b>{html.escape(card['collection'] or 'N/A')}</b>", parse_mode='HTML')
 
-# Register dot-prefixed aliases after these handlers have been defined.
-DOT_COMMANDS.update({
-    "spwg": spwg_cmd,
-    "bid": bid_cmd,
-    "get": get_bid_cmd,
-    "giftcode": giftcode_cmd,
-})
-
 async def auction_recovery_worker(bot):
     """Settle auctions whose stop time passed, including after a bot restart."""
     while db_pool is None:
@@ -7915,6 +7871,7 @@ def main():
     if not TOKEN:
         raise RuntimeError("BOT_TOKEN is missing. Set it in Railway Variables.")
 
+    # Commands are isolated from ordinary chat traffic; DB-heavy activity stats run in background.
     update_processor = UserSerialUpdateProcessor(max_concurrent_updates=24)
     app = (
         Application.builder()
@@ -8010,7 +7967,6 @@ def main():
     app.add_handler(InlineQueryHandler(inline_query_handler))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.VIDEO), reveal_forwarded_spawn_in_dm), group=-3)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & (~filters.COMMAND), tg_bet_amount_handler), group=-1)
-    app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND) & filters.Regex(r"^\.[A-Za-z0-9_]+(?:@[A-Za-z0-9_]+)?(?:\s|$)"), dot_command_router), group=0)
     app.add_handler(MessageHandler(filters.ALL & (~filters.COMMAND), message_handler))
 
     print("🤖 Python Game Bot Running...")
