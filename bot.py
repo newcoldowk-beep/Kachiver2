@@ -5,7 +5,6 @@ import random
 import re
 import string
 import time
-import traceback
 import datetime
 import html
 import unicodedata
@@ -233,16 +232,6 @@ seen_registered_groups = set()
 daily_active_seen = set()
 daily_active_lock = asyncio.Lock()
 
-def _log_background_task_result(task):
-    """Consume background task exceptions so they are logged, not silently lost."""
-    try:
-        task.result()
-    except asyncio.CancelledError:
-        pass
-    except Exception as exc:
-        print(f"Background task failed: {type(exc).__name__}: {exc}")
-
-
 # Process updates from different users concurrently, while keeping each user's
 # updates ordered. This protects user-scoped in-memory state from same-user races.
 class UserSerialUpdateProcessor(BaseUpdateProcessor):
@@ -267,11 +256,12 @@ class UserSerialUpdateProcessor(BaseUpdateProcessor):
         user = update.effective_user
         chat = update.effective_chat
 
-        # Track daily activity in the background. Database activity tracking
-        # must never hold up a user's command or callback while the DB pool is busy.
+        # Count unique daily active users across messages, commands and callbacks.
         if user is not None and not user.is_bot and db_pool:
-            task = asyncio.create_task(record_daily_active_user(user.id))
-            task.add_done_callback(_log_background_task_result)
+            try:
+                await record_daily_active_user(user.id)
+            except Exception as e:
+                print(f"Daily active user tracking failed: {type(e).__name__}: {e}")
 
         if user is not None:
             owner_key = ("user", user.id)
@@ -285,13 +275,9 @@ class UserSerialUpdateProcessor(BaseUpdateProcessor):
         if message is not None:
             message_text = message.text or message.caption or ""
 
-        # Slash and dot-prefixed commands share a dedicated ordered lane.
-        # Without recognizing dot aliases here, they can queue behind ordinary
-        # group messages from the same user and appear intermittently unresponsive.
-        is_command = (
-            update.callback_query is None
-            and bool(re.match(r"^\\s*[/.][A-Za-z0-9_]+(?:@[A-Za-z0-9_]+)?(?:\\s|$)", message_text))
-        )
+        # Commands get their own ordered lane so group chatter cannot hold
+        # up a user's /commands. Other updates remain ordered with each other.
+        is_command = update.callback_query is None and message_text.lstrip().startswith("/")
         lane = "command" if is_command else "other"
         lock_key = (owner_key, lane)
 
@@ -7602,23 +7588,13 @@ async def post_init(app: Application):
 
 
 async def application_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    """Log full handler failures so intermittent command failures can be diagnosed."""
+    """Log unexpected handler errors without stopping the polling process."""
     error = context.error
     update_id = getattr(update, "update_id", "unknown")
-    user = getattr(update, "effective_user", None)
-    chat = getattr(update, "effective_chat", None)
-    message = getattr(update, "effective_message", None)
-    command_text = ""
-    if message is not None:
-        command_text = (message.text or message.caption or "")[:160]
     print(
-        "⚠️ Unhandled update error "
-        f"(update_id={update_id}, user_id={getattr(user, 'id', None)}, "
-        f"chat_id={getattr(chat, 'id', None)}, text={command_text!r}): "
+        f"⚠️ Unhandled update error (update_id={update_id}): "
         f"{type(error).__name__}: {error}"
     )
-    if error is not None:
-        print("".join(traceback.format_exception(type(error), error, error.__traceback__)))
 
 
 
@@ -7939,7 +7915,7 @@ def main():
     if not TOKEN:
         raise RuntimeError("BOT_TOKEN is missing. Set it in Railway Variables.")
 
-    # Commands are isolated from ordinary chat traffic; DB-heavy activity stats run in background.\n    update_processor = UserSerialUpdateProcessor(max_concurrent_updates=24)
+    update_processor = UserSerialUpdateProcessor(max_concurrent_updates=24)
     app = (
         Application.builder()
         .token(TOKEN)
