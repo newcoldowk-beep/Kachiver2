@@ -1769,18 +1769,14 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None,
         if not bot_username:
             bot_username = (await context.bot.get_me()).username
         learn_url = f"https://t.me/{bot_username}?start=guide"
-        spawn_keyboard = InlineKeyboardMarkup([[
-            InlineKeyboardButton("Learn📚", url=learn_url, style="primary")
-        ]])
+        caption += f"\n\n<a href=\"{html.escape(learn_url, quote=True)}\">Learn📚</a>"
         if card['type'] == 'photo':
             msg = await context.bot.send_photo(
-                chat_id, card['file_id'], caption=caption, parse_mode='HTML',
-                reply_markup=spawn_keyboard
+                chat_id, card['file_id'], caption=caption, parse_mode='HTML'
             )
         else:
             msg = await context.bot.send_video(
-                chat_id, card['file_id'], caption=caption, parse_mode='HTML',
-                reply_markup=spawn_keyboard
+                chat_id, card['file_id'], caption=caption, parse_mode='HTML'
             )
     except Exception as e:
         print(f"Could not send character spawn: {e}")
@@ -4610,7 +4606,7 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
         full_text = f"{text_header}\n\n🍀Collection\n<i>No cards found.</i>"
         keyboard = InlineKeyboardMarkup([
             [
-                InlineKeyboardButton(f"Harem❄ ({all_owned_total})", switch_inline_query_current_chat=f"harem.{target_id}", style="success")
+                InlineKeyboardButton(f"Harem❄ ({all_owned_total})", switch_inline_query_current_chat=f"harem.{target_id}", style="primary")
             ]
         ])
         if isinstance(update_or_query, Update):
@@ -4669,7 +4665,7 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
         for c in cards_in_col:
             r_emoji = get_rarity_emoji(c.get('rarity'))
             count_str = f"({c['amount']}x)" if c['amount'] > 1 else "(1x)"
-            row_text = f"{html.escape(str(c['card_id']))}|{r_emoji} <b>{html.escape(get_rarity_name(c.get('rarity')))}</b>|<b>{html.escape(c['name'] or '')}</b> {count_str}"
+            row_text = f"{html.escape(str(c['card_id']))}|{r_emoji}|{html.escape(c['name'] or '')} {count_str}"
             content_blocks.append(f"<blockquote>{row_text}</blockquote>")
 
     cards_info = "\n".join(content_blocks)
@@ -4681,14 +4677,14 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
     if total_pages > 1:
         nav_row = []
         if page > 0:
-            nav_row.append(InlineKeyboardButton("◀️ Back", callback_data=f"kcpage_{page - 1}_{target_id}", style="primary"))
+            nav_row.append(InlineKeyboardButton("◀️ Back", callback_data=f"kcpage_{page - 1}_{target_id}"))
         if page < total_pages - 1:
-            nav_row.append(InlineKeyboardButton("Next ▶️", callback_data=f"kcpage_{page + 1}_{target_id}", style="primary"))
+            nav_row.append(InlineKeyboardButton("Next ▶️", callback_data=f"kcpage_{page + 1}_{target_id}"))
         if nav_row:
             keyboard_rows.append(nav_row)
 
     keyboard_rows.append([
-        InlineKeyboardButton(f"Harem❄ ({all_owned_total})", switch_inline_query_current_chat=f"harem.{target_id}", style="success")
+        InlineKeyboardButton(f"Harem❄ ({all_owned_total})", switch_inline_query_current_chat=f"harem.{target_id}", style="primary")
     ])
     markup = InlineKeyboardMarkup(keyboard_rows)
 
@@ -5312,6 +5308,11 @@ async def cll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user or not await _is_card_admin_user(user.id):
         return await _safe_reply_text(msg, "❌ Bot Admin / Card Admin သာ အသုံးပြုနိုင်ပါတယ်။")
 
+    # Legacy workflow: /cll id id id -> ask for one collection name -> user replies.
+    # Keep the current batch formats (ID / Collection) working as before.
+    if context.args and not any(arg == "/" for arg in context.args):
+        return await _start_card_edit(update, context, "collection")
+
     # Batch format:
     # /cll
     # 1009 / Moana
@@ -5559,7 +5560,7 @@ async def _get_collection_names():
 
 async def render_collection_page(target, page=0):
     names = await _get_collection_names()
-    page_size = 10
+    page_size = 30
     total = len(names)
     pages = max(1, (total + page_size - 1) // page_size)
     page = max(0, min(int(page), pages - 1))
