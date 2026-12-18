@@ -8,6 +8,7 @@ import time
 import traceback
 import datetime
 import html
+import math
 import unicodedata
 import uuid
 import asyncpg
@@ -196,6 +197,8 @@ group_threshold = {}
 pending_gifts = {}
 active_card_drops = {}
 active_high_rarity_quizzes = {}  # quiz message_id -> card + random correct choice
+high_quiz_locks = {}
+active_boom_games = {}  # user_id -> active Boom session
 pending_catch_targets = {}  # (chat_id, user_id) -> spawned card message ID after .k reveal
 card_drop_locks = {}
 card_claim_locks = {}  # Serialize /mm claims per chat, including DB fallback.
@@ -1721,14 +1724,19 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None,
     if card.get('rarity') in high_rarities and not quiz_passed:
         correct = random.randint(1, 4)
         buttons = [[
-            InlineKeyboardButton(str(number), callback_data=f"highquiz_{number}",
-                                 style="primary" if number == correct else "danger")
+            InlineKeyboardButton(
+                str(number),
+                callback_data=f"highquiz_{number}",
+                style="success" if number == correct else "primary"
+            )
             for number in range(1, 5)
         ]]
         try:
             quiz_msg = await context.bot.send_message(
                 chat_id, "Spawn High Rarity 🍁\nPlease Choose Correct Button 💠",
-                reply_markup=InlineKeyboardMarkup(buttons)
+                reply_markup=InlineKeyboardMarkup(buttons),
+                reply_to_message_id=reply_to_message_id,
+                allow_sending_without_reply=True
             )
             quiz_data = {
                 "chat_id": chat_id, "card": dict(card), "correct": correct,
@@ -1739,37 +1747,43 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None,
 
             async def expire_high_rarity_quiz(message_id, expected_quiz):
                 await asyncio.sleep(50)
-                current_quiz = active_high_rarity_quizzes.get(message_id)
-                if current_quiz is not expected_quiz or current_quiz.get("used"):
-                    return
-                current_quiz["used"] = True
-                active_high_rarity_quizzes.pop(message_id, None)
-                try:
-                    await context.bot.edit_message_text(
-                        chat_id=chat_id,
-                        message_id=message_id,
-                        text="⌛ အချိန် 50 စက္ကန့် ပြည့်သွားပါပြီ။ ကဒ်သက်တမ်းကုန်သွားပါပြီ။",
-                        reply_markup=None
-                    )
-                except Exception as expire_error:
-                    print(f"Could not expire high-rarity quiz {message_id}: {expire_error}")
+                lock = high_quiz_locks.setdefault(message_id, asyncio.Lock())
+                async with lock:
+                    current_quiz = active_high_rarity_quizzes.get(message_id)
+                    if current_quiz is not expected_quiz or current_quiz.get("used"):
+                        return
+                    current_quiz["used"] = True
+                    active_high_rarity_quizzes.pop(message_id, None)
+                    try:
+                        await context.bot.edit_message_text(
+                            chat_id=chat_id, message_id=message_id,
+                            text="⌛ အချိန် 50 စက္ကန့် ပြည့်သွားပါပြီ။ ကဒ်သက်တမ်းကုန်သွားပါပြီ။",
+                            reply_markup=None
+                        )
+                    except Exception as expire_error:
+                        print(f"Could not expire high-rarity quiz {message_id}: {expire_error}")
+                    high_quiz_locks.pop(message_id, None)
 
             asyncio.create_task(expire_high_rarity_quiz(quiz_msg.message_id, quiz_data))
             return quiz_msg
         except Exception as e:
-            print(f"Could not send high-rarity quiz: {e}")
+            print(f"Could not send high-rarity quiz: {type(e).__name__}: {e}")
             return None
 
     rarity_emoji = get_rarity_emoji(card.get('rarity') or 'Ten')
-    caption = (f"{rarity_emoji} Kachi Character Has Spawned In The Chat🍁\n\n"
-               "ғᴀsᴛ ᴛᴏ ᴄᴀᴛᴄʜ ᴛʜɪs ᴄʜᴀʀᴀᴄᴛᴇʀ ғᴏʀ ʏᴏᴜʀ ʜᴀʀᴇᴍ\n"
-               "ᴜsᴇ /mm ɴᴀᴍᴇ")
+    caption = (f"{rarity_emoji} 𝗞𝗮𝗰𝗵𝗶 𝗖𝗵𝗮𝗿𝗮𝗰𝘁𝗲𝗿 𝗛𝗮𝘀 𝗦𝗽𝗮𝘄𝗻𝗲𝗱 𝗜𝗻 𝗧𝗵𝗲 𝗖𝗵𝗮𝘁\n\n"
+               "𝙵ᴀsᴛ ᴛᴏ ᴄᴀᴛᴄʜ ᴛʜɪs ᴄʜᴀʀᴀᴄᴛᴇʀ ғᴏʀ\n"
+               "ʏᴏᴜʀ ʜᴀʀᴇᴍ /mm ɴᴀᴍᴇ\n\n"
+               "Learn📚")
     try:
         bot_username = getattr(context.bot, "username", None)
         if not bot_username:
             bot_username = (await context.bot.get_me()).username
         learn_url = f"https://t.me/{bot_username}?start=guide"
-        caption += f"\n\n<a href=\"{html.escape(learn_url, quote=True)}\">Learn📚</a>"
+        caption = caption.replace(
+            "Learn📚",
+            f'<a href="{html.escape(learn_url, quote=True)}">Learn📚</a>'
+        )
         if card['type'] == 'photo':
             msg = await context.bot.send_photo(
                 chat_id, card['file_id'], caption=caption, parse_mode='HTML'
@@ -2178,17 +2192,35 @@ async def run_character_drop_timer(context: ContextTypes.DEFAULT_TYPE, msg_id: i
                 current['ended'] = True
                 expired = True
     if expired:
+        current_drop = active_card_drops.get(msg_id)
+        expired_card = (current_drop or {}).get('card', {})
+        if not expired_card:
+            try:
+                async with db_pool.acquire() as conn:
+                    saved = await conn.fetchrow(
+                        "SELECT card_id, card_name, card_type, file_id, rarity, collection "
+                        "FROM active_card_drops WHERE chat_id=$1 AND message_id=$2",
+                        chat_id, msg_id
+                    )
+                if saved:
+                    expired_card = {
+                        'card_id': saved['card_id'], 'name': saved['card_name'],
+                        'type': saved['card_type'], 'file_id': saved['file_id'],
+                        'rarity': saved['rarity'], 'collection': saved['collection']
+                    }
+            except Exception as lookup_error:
+                print(f"Could not load expired card {msg_id}: {lookup_error}")
         reveal_caption = "🕰️ 𝗧𝗜𝗠𝗘 𝗢𝗨𝗧"
         try:
-            if card.get('file_id') and card.get('type') == 'photo':
+            if expired_card.get('file_id') and expired_card.get('type') == 'photo':
                 await context.bot.send_photo(
-                    chat_id=chat_id, photo=card['file_id'], caption=reveal_caption,
+                    chat_id=chat_id, photo=expired_card['file_id'], caption=reveal_caption,
                     parse_mode='HTML', reply_to_message_id=msg_id,
                     allow_sending_without_reply=True
                 )
-            elif card.get('file_id') and card.get('type') == 'video':
+            elif expired_card.get('file_id') and expired_card.get('type') == 'video':
                 await context.bot.send_video(
-                    chat_id=chat_id, video=card['file_id'], caption=reveal_caption,
+                    chat_id=chat_id, video=expired_card['file_id'], caption=reveal_caption,
                     parse_mode='HTML', reply_to_message_id=msg_id,
                     allow_sending_without_reply=True
                 )
@@ -4735,7 +4767,8 @@ async def kachi_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("Send Kachi", url=f"https://t.me/{bot_info.username}?start=kachi_{target_id}", style="success")],
         [InlineKeyboardButton("🎰 Slot", callback_data=f"kachi_slot_{target_id}", style="primary"),
-         InlineKeyboardButton("🎲 Dice", callback_data=f"kachi_dice_{target_id}", style="primary")]
+         InlineKeyboardButton("🎲 Dice", callback_data=f"kachi_dice_{target_id}", style="primary"),
+         InlineKeyboardButton("💣 Boom", callback_data=f"kachi_boom_{target_id}", style="primary")]
     ])
     
     await _safe_reply_text(update.effective_message, text, parse_mode="HTML", reply_markup=keyboard)
@@ -6165,18 +6198,37 @@ Status: Successful ✅
             print(f"Error in group message handler: {e}")
 
 async def trigger_card_drop(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
+    anim = None
     try:
-        anim = await context.bot.send_message(chat_id, '🐌')
-    except Exception:
-        anim = None
-    await asyncio.sleep(4)
-    if anim:
-        try: await context.bot.delete_message(chat_id, anim.message_id)
-        except Exception: pass
-    async with db_pool.acquire() as conn:
-        card = await get_weighted_random_card(conn)
-    if card:
-        await send_character_spawn(context, chat_id, card)
+        try:
+            anim = await context.bot.send_message(chat_id, '🐌')
+        except Exception as animation_error:
+            print(f"Drop animation unavailable in {chat_id}: {animation_error}")
+        await asyncio.sleep(4)
+        if anim:
+            try:
+                await context.bot.delete_message(chat_id, anim.message_id)
+            except Exception:
+                pass
+        async with db_pool.acquire() as conn:
+            card = await get_weighted_random_card(conn)
+        if not card:
+            raise RuntimeError("No eligible cards available")
+        sent = await send_character_spawn(context, chat_id, card)
+        if sent is None:
+            raise RuntimeError("Telegram did not accept the card/quiz spawn")
+    except Exception as drop_error:
+        print(f"Automatic card drop failed in {chat_id}: {type(drop_error).__name__}: {drop_error}")
+        # The 95-message threshold was reset before this task started.
+        # Restore it to 94 so the next eligible group message retries the drop.
+        try:
+            async with db_pool.acquire() as conn:
+                await conn.execute(
+                    "UPDATE groups SET msg_count=94 WHERE chat_id=$1 AND msg_count=0",
+                    chat_id
+                )
+        except Exception as retry_error:
+            print(f"Could not restore card-drop threshold for {chat_id}: {retry_error}")
 
 
 async def tg_start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -6531,6 +6583,100 @@ async def kbet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     game["message_id"] = sent.message_id
 
 
+
+
+def _boom_multiplier(bombs: int, safe_picks: int) -> float:
+    """House-edge-adjusted fair multiplier for a 25-cell board."""
+    if safe_picks <= 0:
+        return 1.0
+    probability = 1.0
+    for step in range(safe_picks):
+        probability *= (25 - bombs - step) / (25 - step)
+    return round((0.97 / probability), 4)
+
+
+def _boom_keyboard(game):
+    rows = []
+    for row_index in range(5):
+        row = []
+        for col_index in range(5):
+            cell = row_index * 5 + col_index
+            if cell in game["revealed"]:
+                label = "💣" if cell in game["bomb_cells"] else "✅"
+                row.append(InlineKeyboardButton(label, callback_data=f"boom_seen_{game['owner_id']}"))
+            else:
+                row.append(InlineKeyboardButton("💠", callback_data=f"boom_pick_{game['owner_id']}_{cell}"))
+        rows.append(row)
+    rows.append([InlineKeyboardButton(
+        f"💰 Cash Out ({game['safe_picks']})",
+        callback_data=f"boom_cash_{game['owner_id']}",
+        style="success"
+    )])
+    return InlineKeyboardMarkup(rows)
+
+
+def _boom_text(game):
+    return (
+        "💣 <b>KACHI BOOM GAME</b>\n\n"
+        f"👤 Player Name - {html.escape(game['display_name'])}\n"
+        f"🆔 ID - <code>{game['owner_id']}</code>\n"
+        f"💵 Bet Amount - {game['bet_amount']:,} Kachi\n"
+        f"💳 Balance - {game['balance']:,} Kachi\n\n"
+        f"Choose Total Boom💣💣💣 — {game['bombs']} bombs\n"
+        f"✅ Safe Picks — {game['safe_picks']}\n"
+        f"📈 Cash Out — {game['bet_amount'] * _boom_multiplier(game['bombs'], game['safe_picks']):,.0f} Kachi"
+    )
+
+
+@restricted_command
+async def boom_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg, user, chat = update.effective_message, update.effective_user, update.effective_chat
+    if not msg or not user or not chat:
+        return
+    if user.id in active_boom_games:
+        return await _safe_reply_text(
+            msg,
+            f"⚠️ အရင် Boom ပွဲ မပြီးသေးပါဘူး။ အရင်ပွဲကို အောက်က Cash Out နဲ့ အဆုံးသတ်ပါ။"
+        )
+    if len(context.args or []) != 1:
+        return await _safe_reply_text(msg, "အသုံးပြုပုံ — /boom amount\nဥပမာ — /boom 1000")
+    try:
+        amount = int(context.args[0].replace(",", ""))
+    except (TypeError, ValueError):
+        return await _safe_reply_text(msg, "❌ Bet Amount ကို ဂဏန်းနဲ့ရေးပါ။ ဥပမာ /boom 1000")
+    if amount <= 0 or amount > 10000000:
+        return await _safe_reply_text(msg, "❌ Bet Amount သည် 1 မှ 10,000,000 Kachi အတွင်း ဖြစ်ရပါမယ်။")
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT coins, name FROM users WHERE user_id=$1", user.id)
+    balance = int(row["coins"] or 0) if row else 0
+    if not row:
+        return await _safe_reply_text(msg, "❌ User အကောင့်မတွေ့ပါ။ အရင်ဆုံး /start လုပ်ပါ။")
+    if balance < amount:
+        return await _safe_reply_text(msg, f"❌ Kachi မလုံလောက်ပါ။ လက်ကျန် {balance:,} Kachi ရှိပါတယ်။")
+    display_name = row["name"] or user.first_name
+    keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("3💣", callback_data=f"boom_start_{user.id}_3", style="primary"),
+            InlineKeyboardButton("6💣", callback_data=f"boom_start_{user.id}_6", style="primary"),
+            InlineKeyboardButton("9💣", callback_data=f"boom_start_{user.id}_9", style="primary")
+        ],
+        [
+            InlineKeyboardButton("Cancel", callback_data=f"boom_cancel_{user.id}", style="danger")
+        ]
+    ])
+    sent = await _safe_reply_text(
+        msg,
+        f"💣 <b>KACHI BOOM GAME</b>\n\nPlayer Name - {html.escape(display_name)}\nID - <code>{user.id}</code>\nBet Amount - {amount:,} Kachi\nBalance - {balance:,} Kachi\n\nChoose Total Boom💣💣💣",
+        parse_mode="HTML", reply_markup=keyboard
+    )
+    active_boom_games[user.id] = {
+        "owner_id": user.id, "chat_id": chat.id, "message_id": sent.message_id,
+        "display_name": display_name, "bet_amount": amount, "balance": balance,
+        "stage": "bombs", "bombs": None, "bomb_cells": set(), "revealed": set(),
+        "safe_picks": 0, "settled": False, "lock": asyncio.Lock()
+    }
+
+
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if query and query.data and query.data.startswith("ncll_page_"):
@@ -6789,40 +6935,57 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if page+1<pages: nav.append(InlineKeyboardButton("Next ▶️",callback_data=f"tdcpage_{date.isoformat()}_{page+1}"))
         return await query.edit_message_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup([nav]) if nav else None)
     if query and query.data and query.data.startswith("highquiz_"):
-        quiz = active_high_rarity_quizzes.get(query.message.message_id if query.message else None)
-        if not quiz or quiz.get("used"):
-            return await query.answer("ဒီရွေးချယ်မှုကို အသုံးပြုပြီးပါပြီ။ နောက်ကတ်ကို စောင့်ပါ။", show_alert=True)
-        if time.time() >= quiz.get("expires_at", quiz.get("created_at", 0) + 50):
+        quiz_id = query.message.message_id if query.message else None
+        if quiz_id is None:
+            return await query.answer("ဒီမေးခွန်း မရှိတော့ပါ။", show_alert=True)
+        lock = high_quiz_locks.setdefault(quiz_id, asyncio.Lock())
+        async with lock:
+            quiz = active_high_rarity_quizzes.get(quiz_id)
+            if not quiz or quiz.get("used"):
+                return await query.answer("ဒီရွေးချယ်မှုကို အသုံးပြုပြီးပါပြီ။ နောက်ကတ်ကို စောင့်ပါ။", show_alert=True)
+            if time.time() >= quiz.get("expires_at", quiz.get("created_at", 0) + 50):
+                quiz["used"] = True
+                active_high_rarity_quizzes.pop(quiz_id, None)
+                try:
+                    await query.edit_message_text(
+                        "⌛ အချိန် 50 စက္ကန့် ပြည့်သွားပါပြီ။ ကဒ်သက်တမ်းကုန်သွားပါပြီ။",
+                        reply_markup=None
+                    )
+                except Exception:
+                    pass
+                high_quiz_locks.pop(quiz_id, None)
+                return await query.answer("ဒီမေးခွန်း သက်တမ်းကုန်သွားပါပြီ။ နောက်ကတ်ကို စောင့်ပါ။", show_alert=True)
+            selected = int(query.data.rsplit("_", 1)[1])
+            if selected != quiz["correct"]:
+                quiz["used"] = True
+                active_high_rarity_quizzes.pop(quiz_id, None)
+                mention = get_mention(query.from_user.id, query.from_user.first_name)
+                try:
+                    await query.edit_message_text(
+                        f"❌ {mention} သည် အမှားကို နှိပ်လိုက်ပါပြီ။\nနောက်ကတ်ကျမှ ထပ်ကောက်ပါ။",
+                        parse_mode="HTML", reply_markup=None
+                    )
+                except Exception:
+                    pass
+                high_quiz_locks.pop(quiz_id, None)
+                return await query.answer("Wrong button!", show_alert=True)
+            # Mark used only after the actual card post succeeds, so transient Telegram
+            # send failures do not silently consume the high-rarity reward.
+            try:
+                posted = await send_character_spawn(context, quiz["chat_id"], quiz["card"], quiz_passed=True)
+                if posted is None:
+                    return await query.answer("ကဒ်ပို့မရသေးပါ။ ထပ်နှိပ်ကြည့်ပါ။", show_alert=True)
+            except Exception as post_error:
+                print(f"High rarity card post failed: {type(post_error).__name__}: {post_error}")
+                return await query.answer("ကဒ်ပို့ရာမှာ ခဏတာအမှားဖြစ်ပါတယ်။ ထပ်နှိပ်ကြည့်ပါ။", show_alert=True)
             quiz["used"] = True
-            active_high_rarity_quizzes.pop(query.message.message_id, None)
+            active_high_rarity_quizzes.pop(quiz_id, None)
             try:
-                await query.edit_message_text(
-                    "⌛ အချိန် 50 စက္ကန့် ပြည့်သွားပါပြီ။ ကဒ်သက်တမ်းကုန်သွားပါပြီ။",
-                    reply_markup=None
-                )
+                await query.edit_message_text("✅ မှန်ကန်ပါတယ်။ High Rarity ကတ် ပေါ်လာပါပြီ။", reply_markup=None)
             except Exception:
                 pass
-            return await query.answer("ဒီမေးခွန်း သက်တမ်းကုန်သွားပါပြီ။ နောက်ကတ်ကို စောင့်ပါ။", show_alert=True)
-        quiz["used"] = True
-        selected = int(query.data.rsplit("_", 1)[1])
-        active_high_rarity_quizzes.pop(query.message.message_id, None)
-        if selected != quiz["correct"]:
-            mention = get_mention(query.from_user.id, query.from_user.first_name)
-            try:
-                await query.edit_message_text(
-                    f"❌ {mention} သည် အမှားကို နှိပ်လိုက်ပါပြီ။\nနောက်ကတ်ကျမှ ထပ်ကောက်ပါ။",
-                    parse_mode="HTML", reply_markup=None
-                )
-            except Exception:
-                pass
-            return await query.answer("Wrong button!", show_alert=True)
-        try:
-            await query.edit_message_text("✅ မှန်ကန်ပါတယ်။ High Rarity ကတ် ပေါ်လာပါပြီ။", reply_markup=None)
-        except Exception:
-            pass
-        await query.answer("Correct! High Rarity card unlocked.")
-        await send_character_spawn(context, quiz["chat_id"], quiz["card"], quiz_passed=True)
-        return
+            high_quiz_locks.pop(quiz_id, None)
+            return await query.answer("Correct! High Rarity card unlocked.")
     if query and query.data and query.data.startswith("kdic_"):
         data = query.data
         user = query.from_user
@@ -6902,6 +7065,153 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = query.message.chat_id
     msg_id = query.message.message_id
     data = query.data
+
+    if data.startswith("kachi_boom_"):
+        try:
+            owner_id = int(data.rsplit("_", 1)[1])
+        except ValueError:
+            return await query.answer("Game data မမှန်ပါ။", show_alert=True)
+        if user.id != owner_id:
+            return await query.answer("ဒီဂိမ်းကို စတင်သူတစ်ယောက်တည်းသာ အသုံးပြုနိုင်ပါတယ်။", show_alert=True)
+        if owner_id in active_boom_games:
+            game = active_boom_games[owner_id]
+            return await query.answer(
+                f"အရင် Boom ပွဲ မပြီးသေးပါ။ လက်ရှိရွေးထားတာ {game.get('safe_picks', 0)} ခုပါ။",
+                show_alert=True
+            )
+        await query.answer("💣 /boom amount နဲ့ လောင်းကြေးထည့်ပြီး စတင်ပါ။", show_alert=True)
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id, text="💣 Boom Game စတင်ရန် — /boom amount",
+                reply_to_message_id=msg_id, allow_sending_without_reply=True
+            )
+        except Exception:
+            pass
+        return
+
+    if data.startswith("boom_"):
+        parts = data.split("_")
+        try:
+            owner_id = int(parts[2])
+        except (ValueError, IndexError):
+            return await query.answer("Game data မမှန်ပါ။", show_alert=True)
+        if user.id != owner_id:
+            return await query.answer("ဒီဂိမ်းကို စတင်ထားသူတစ်ယောက်တည်းသာ ကစားနိုင်ပါတယ်။", show_alert=True)
+        game = active_boom_games.get(owner_id)
+        if not game or game.get("message_id") != msg_id or game.get("chat_id") != chat_id:
+            return await query.answer("ဒီ Boom ပွဲ မရှိတော့ပါ။", show_alert=True)
+        lock = game["lock"]
+        async with lock:
+            action = parts[1]
+            if action == "cancel":
+                if game["stage"] != "bombs":
+                    return await query.answer("စတင်ပြီးသောဂိမ်းကို Cancel မလုပ်နိုင်ပါ။ Cash Out ကိုသုံးပါ။", show_alert=True)
+                active_boom_games.pop(owner_id, None)
+                await query.answer("Cancelled")
+                return await query.edit_message_text("❌ Boom Game Cancelled။ လောင်းကြေး မဖြတ်ရသေးပါ။", reply_markup=None)
+            if action == "start":
+                if game["stage"] != "bombs":
+                    return await query.answer("ဂိမ်းစတင်ပြီးပါပြီ။", show_alert=True)
+                try:
+                    bombs = int(parts[3])
+                except (ValueError, IndexError):
+                    return await query.answer("Boom အရေအတွက် မမှန်ပါ။", show_alert=True)
+                if bombs not in (3, 6, 9):
+                    return await query.answer("3, 6, 9 ထဲမှ ရွေးပါ။", show_alert=True)
+                async with db_pool.acquire() as conn:
+                    async with conn.transaction():
+                        wallet = await conn.fetchrow(
+                            "UPDATE users SET coins=coins-$1 WHERE user_id=$2 AND coins >= $1 RETURNING coins",
+                            game["bet_amount"], owner_id
+                        )
+                if not wallet:
+                    active_boom_games.pop(owner_id, None)
+                    return await query.answer("Kachi မလုံလောက်တော့ပါ။", show_alert=True)
+                game.update({
+                    "stage": "playing", "bombs": bombs,
+                    "bomb_cells": set(random.sample(range(25), bombs)),
+                    "balance": int(wallet["coins"])
+                })
+                await query.answer(f"{bombs}💣 Game Started!")
+                return await query.edit_message_text(
+                    _boom_text(game), parse_mode="HTML", reply_markup=_boom_keyboard(game)
+                )
+            if action == "seen":
+                return await query.answer("ဒီကွက်ကို ရွေးပြီးပါပြီ။")
+            if game["stage"] != "playing":
+                return await query.answer("ဒီဂိမ်း မလည်ပတ်တော့ပါ။", show_alert=True)
+            if action == "pick":
+                try:
+                    cell = int(parts[3])
+                except (ValueError, IndexError):
+                    return await query.answer("ကွက်နံပါတ် မမှန်ပါ။", show_alert=True)
+                if not 0 <= cell < 25:
+                    return await query.answer("ကွက်နံပါတ် မမှန်ပါ။", show_alert=True)
+                if cell in game["revealed"]:
+                    return await query.answer("ဒီကွက်ကို ရွေးပြီးပါပြီ။")
+                game["revealed"].add(cell)
+                if cell in game["bomb_cells"]:
+                    game["stage"] = "ended"
+                    game["settled"] = True
+                    active_boom_games.pop(owner_id, None)
+                    for idx in range(25):
+                        if idx in game["bomb_cells"]:
+                            continue
+                        if idx in game["revealed"]:
+                            continue
+                    final_rows = []
+                    for r in range(5):
+                        final_rows.append([
+                            InlineKeyboardButton(
+                                "💣" if r*5+c in game["bomb_cells"] else ("✅" if r*5+c in game["revealed"] else "▫️"),
+                                callback_data=f"boom_seen_{owner_id}"
+                            ) for c in range(5)
+                        ])
+                    await query.answer("💥 BOOM! Bet Lost.", show_alert=True)
+                    return await query.edit_message_text(
+                        _boom_text(game) + "\n\n💥 <b>BOOM! You Lost.</b>\nဆုငွေ — 0 Kachi",
+                        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(final_rows)
+                    )
+                game["safe_picks"] += 1
+                await query.answer("✅ Safe!")
+                return await query.edit_message_text(
+                    _boom_text(game), parse_mode="HTML", reply_markup=_boom_keyboard(game)
+                )
+            if action == "cash":
+                if game["safe_picks"] < 3:
+                    return await query.answer("Cash Out လုပ်ရန် အနည်းဆုံး 3 ကွက် ရွေးရပါမယ်။", show_alert=True)
+                payout = int(game["bet_amount"] * _boom_multiplier(game["bombs"], game["safe_picks"]))
+                try:
+                    async with db_pool.acquire() as conn:
+                        async with conn.transaction():
+                            wallet = await conn.fetchrow(
+                                "UPDATE users SET coins=COALESCE(coins,0)+$1 WHERE user_id=$2 RETURNING coins",
+                                payout, owner_id
+                            )
+                    if not wallet:
+                        return await query.answer("Wallet မတွေ့ပါ။ Cash Out မပြီးသေးပါ၊ ထပ်ကြိုးစားပါ။", show_alert=True)
+                except Exception as payout_error:
+                    print(f"Boom cashout payout failed for {owner_id}: {type(payout_error).__name__}: {payout_error}")
+                    return await query.answer("Cash Out လုပ်ရာတွင် ခဏတာအမှားဖြစ်ပါတယ်။ ထပ်နှိပ်ကြည့်ပါ။", show_alert=True)
+                balance = int(wallet["coins"] or 0)
+                game["balance"] = balance
+                game["stage"] = "ended"
+                game["settled"] = True
+                active_boom_games.pop(owner_id, None)
+                final_rows = []
+                for r in range(5):
+                    final_rows.append([
+                        InlineKeyboardButton(
+                            "💣" if r*5+c in game["bomb_cells"] else ("✅" if r*5+c in game["revealed"] else "▫️"),
+                            callback_data=f"boom_seen_{owner_id}"
+                        ) for c in range(5)
+                    ])
+                await query.answer(f"Cash Out +{payout:,} Kachi")
+                return await query.edit_message_text(
+                    _boom_text(game) + f"\n\n💰 <b> CASH OUT SUCCESS </b>\nဆုငွေ — {payout:,} Kachi\nလက်ကျန် — {balance:,} Kachi",
+                    parse_mode="HTML", reply_markup=InlineKeyboardMarkup(final_rows)
+                )
+            return await query.answer()
 
     asyncio.create_task(register_user_group(user, query.message.chat, context))
 
@@ -7903,6 +8213,7 @@ def main():
     app.add_handler(CommandHandler("kslot", kslot_cmd))  
     app.add_handler(CommandHandler("kdic", kdic_cmd))
     app.add_handler(CommandHandler("kbet", kbet_cmd))
+    app.add_handler(CommandHandler("boom", boom_cmd))
     app.add_handler(CommandHandler("ksell", ksell_cmd))
     app.add_handler(CommandHandler("edit", edit_card_rarity_cmd))
     app.add_handler(CommandHandler("kfav", kfav_cmd))
