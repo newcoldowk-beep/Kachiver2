@@ -199,6 +199,7 @@ active_card_drops = {}
 active_high_rarity_quizzes = {}  # quiz message_id -> card + random correct choice
 high_quiz_locks = {}
 active_boom_games = {}  # user_id -> active Boom session
+boom_cooldowns = {}  # user_id -> timestamp when the 60-second cooldown ends
 pending_catch_targets = {}  # (chat_id, user_id) -> spawned card message ID after .k reveal
 card_drop_locks = {}
 card_claim_locks = {}  # Serialize /mm claims per chat, including DB fallback.
@@ -1771,7 +1772,7 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None,
             return None
 
     rarity_emoji = get_rarity_emoji(card.get('rarity') or 'Ten')
-    caption = (f"{rarity_emoji} 𝗞𝗮𝗰𝗵𝗶 𝗖𝗵𝗮𝗿𝗮𝗰𝘁𝗲𝗿 𝗛𝗮𝘀 𝗦𝗽𝗮𝘄𝗻𝗲𝗱 𝗜𝗻 𝗧𝗵𝗲 𝗖𝗵𝗮𝘁\n\n"
+    caption = (f"{rarity_emoji} ᴋᴀᴄʜɪ ᴄʜᴀʀᴀᴄᴛᴇʀ ʜᴀs sᴘᴀᴡɴᴇᴅ ɪɴ ᴛʜᴇ ᴄʜᴀᴛ\\n\\n"
                "𝙵ᴀsᴛ ᴛᴏ ᴄᴀᴛᴄʜ ᴛʜɪs ᴄʜᴀʀᴀᴄᴛᴇʀ ғᴏʀ\n"
                "ʏᴏᴜʀ ʜᴀʀᴇᴍ /mm ɴᴀᴍᴇ\n\n"
                "Learn📚")
@@ -2134,6 +2135,43 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         print(f"Could not send claimed card: {e}")
         await _safe_reply_text(msg, caption, parse_mode='HTML', reply_markup=keyboard)
+
+    # Post a separate Main Group announcement only for Supreme and Cataphract catches.
+    if card.get('rarity') in ('Beyond', 'Kryora'):
+        try:
+            rarity_emoji = get_rarity_emoji(card.get('rarity'))
+            winner_mention = get_mention(user.id, user.first_name)
+            spawned_timestamp = float(drop.get('expires_at') or time.time()) - 180
+            drop_time = (
+                datetime.datetime.fromtimestamp(
+                    spawned_timestamp, datetime.timezone.utc
+                ) + datetime.timedelta(hours=6, minutes=30)
+            ).strftime("%Y-%m-%d %I:%M:%S %p")
+            high_rarity_log = (
+                f"🎉 𝐂𝐨𝐧𝐠𝐫𝐚𝐭𝐞! {winner_mention}\\n"
+                f"𝐇𝐞 𝐆𝐨𝐭 𝐇𝐢𝐠𝐡𝐞𝐫 - 𝐑𝐚𝐫𝐢𝐭𝐲 𝐂𝐡𝐚𝐫𝐚𝐜𝐭𝐞𝐫 💗💗\\n\\n"
+                f"Character - {html.escape(str(card.get('name') or 'N/A'))}\\n"
+                f"ID - <code>{html.escape(str(card.get('card_id') or 'N/A'))}</code>\\n"
+                f"Rarity - {rarity_emoji} {html.escape(get_rarity_name(card.get('rarity')))}\\n"
+                f"Collection - {html.escape(str(collection))}\\n"
+                f"Drop Time - {drop_time}"
+            )
+            if card.get('type') == 'photo':
+                await context.bot.send_photo(
+                    chat_id='@Kachi_sGroup',
+                    photo=card['file_id'],
+                    caption=high_rarity_log,
+                    parse_mode='HTML'
+                )
+            else:
+                await context.bot.send_video(
+                    chat_id='@Kachi_sGroup',
+                    video=card['file_id'],
+                    caption=high_rarity_log,
+                    parse_mode='HTML'
+                )
+        except Exception as log_error:
+            print(f"Could not send high-rarity Main Group log: {log_error}")
 
 
 async def mm_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -6634,9 +6672,36 @@ async def boom_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not msg or not user or not chat:
         return
     if user.id in active_boom_games:
+        old_game = active_boom_games[user.id]
+        try:
+            old_chat = await context.bot.get_chat(old_game["chat_id"])
+            if getattr(old_chat, "username", None):
+                game_url = f"https://t.me/{old_chat.username}/{old_game['message_id']}"
+            elif str(old_game["chat_id"]).startswith("-100"):
+                game_url = f"https://t.me/c/{str(old_game['chat_id'])[4:]}/{old_game['message_id']}"
+            else:
+                game_url = None
+            if game_url:
+                return await _safe_reply_text(
+                    msg,
+                    "⚠️ အရင် Boom ပွဲ မပြီးသေးပါဘူး။ အောက်ကခလုတ်ကိုနှိပ်ပြီး လက်ရှိပွဲကို ပြန်သွားပါ။",
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton("↩️ Return to Active Game", url=game_url)
+                    ]])
+                )
+        except Exception as link_error:
+            print(f"Could not create active Boom game link for {user.id}: {link_error}")
         return await _safe_reply_text(
             msg,
-            f"⚠️ အရင် Boom ပွဲ မပြီးသေးပါဘူး။ အရင်ပွဲကို အောက်က Cash Out နဲ့ အဆုံးသတ်ပါ။"
+            "⚠️ အရင် Boom ပွဲ မပြီးသေးပါဘူး။ လက်ရှိပွဲကို အရင်ဆုံးပြီးအောင်လုပ်ပါ။"
+        )
+
+    cooldown_until = boom_cooldowns.get(user.id, 0)
+    remaining = int(cooldown_until - time.time() + 0.999)
+    if remaining > 0:
+        return await _safe_reply_text(
+            msg,
+            f"⏳ Boom တစ်ပွဲပြီးထားလို့ နောက်တစ်ပွဲကစားရန် {remaining} စက္ကန့် စောင့်ပေးပါ။"
         )
     if len(context.args or []) != 1:
         return await _safe_reply_text(msg, "အသုံးပြုပုံ — /boom amount\nဥပမာ — /boom 1000")
@@ -7154,6 +7219,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     game["stage"] = "ended"
                     game["settled"] = True
                     active_boom_games.pop(owner_id, None)
+                    boom_cooldowns[owner_id] = time.time() + 60
                     for idx in range(25):
                         if idx in game["bomb_cells"]:
                             continue
@@ -7169,7 +7235,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         ])
                     await query.answer("💥 BOOM! Bet Lost.", show_alert=True)
                     return await query.edit_message_text(
-                        _boom_text(game) + "\n\n💥 <b>BOOM! You Lost.</b>\nဆုငွေ — 0 Kachi",
+                        _boom_text(game) + "\n\n💥 <b>BOOM! You Lost.</b>\nဆုငွေ — 0 Kachi\n\n⏳ နောက်တစ်ပွဲကစားရန် 1 မိနစ် စောင့်ပေးပါ။",
                         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(final_rows)
                     )
                 game["safe_picks"] += 1
@@ -7198,6 +7264,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 game["stage"] = "ended"
                 game["settled"] = True
                 active_boom_games.pop(owner_id, None)
+                boom_cooldowns[owner_id] = time.time() + 60
                 final_rows = []
                 for r in range(5):
                     final_rows.append([
@@ -7208,7 +7275,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     ])
                 await query.answer(f"Cash Out +{payout:,} Kachi")
                 return await query.edit_message_text(
-                    _boom_text(game) + f"\n\n💰 <b> CASH OUT SUCCESS </b>\nဆုငွေ — {payout:,} Kachi\nလက်ကျန် — {balance:,} Kachi",
+                    _boom_text(game) + f"\n\n💰 <b> CASH OUT SUCCESS </b>\nဆုငွေ — {payout:,} Kachi\nလက်ကျန် — {balance:,} Kachi\n\n⏳ နောက်တစ်ပွဲကစားရန် 1 မိနစ် စောင့်ပေးပါ။",
                     parse_mode="HTML", reply_markup=InlineKeyboardMarkup(final_rows)
                 )
             return await query.answer()
