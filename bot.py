@@ -1772,10 +1772,11 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None,
             return None
 
     rarity_emoji = get_rarity_emoji(card.get('rarity') or 'Ten')
-    caption = (f"{rarity_emoji} ᴋᴀᴄʜɪ ᴄʜᴀʀᴀᴄᴛᴇʀ ʜᴀs sᴘᴀᴡɴᴇᴅ ɪɴ ᴛʜᴇ ᴄʜᴀᴛ\\n\\n"
-               "𝙵ᴀsᴛ ᴛᴏ ᴄᴀᴛᴄʜ ᴛʜɪs ᴄʜᴀʀᴀᴄᴛᴇʀ ғᴏʀ\n"
-               "ʏᴏᴜʀ ʜᴀʀᴇᴍ /mm ɴᴀᴍᴇ\n\n"
-               "Learn📚")
+    caption = (
+        f"{rarity_emoji} 𝗞𝗮𝗰𝗵𝗶 𝗖𝗵𝗮𝗿𝗮𝗰𝘁𝗲𝗿 𝗛𝗮𝘀 𝗦𝗽𝗮𝘄𝗻𝗲𝗱 𝗜𝗻 𝗧𝗵𝗲 𝗖𝗵𝗮𝘁 🍁\n\n"
+        "𝙵ᴀsᴛ ᴛᴏ ᴄᴀᴛᴄʜ ᴛʜɪs ᴄʜᴀʀᴀᴄᴛᴇʀ ғᴏʀ ʏᴏᴜʀ ʜᴀʀᴇᴍ /mm ɴᴀᴍᴇ\n\n"
+        "Learn📚"
+    )
     try:
         bot_username = getattr(context.bot, "username", None)
         if not bot_username:
@@ -2148,12 +2149,12 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ) + datetime.timedelta(hours=6, minutes=30)
             ).strftime("%Y-%m-%d %I:%M:%S %p")
             high_rarity_log = (
-                f"🎉 𝐂𝐨𝐧𝐠𝐫𝐚𝐭𝐞! {winner_mention}\\n"
-                f"𝐇𝐞 𝐆𝐨𝐭 𝐇𝐢𝐠𝐡𝐞𝐫 - 𝐑𝐚𝐫𝐢𝐭𝐲 𝐂𝐡𝐚𝐫𝐚𝐜𝐭𝐞𝐫 💗💗\\n\\n"
-                f"Character - {html.escape(str(card.get('name') or 'N/A'))}\\n"
-                f"ID - <code>{html.escape(str(card.get('card_id') or 'N/A'))}</code>\\n"
-                f"Rarity - {rarity_emoji} {html.escape(get_rarity_name(card.get('rarity')))}\\n"
-                f"Collection - {html.escape(str(collection))}\\n"
+                f"🎉 𝐂𝐨𝐧𝐠𝐫𝐚𝐭𝐞! {winner_mention}\n"
+                f"𝐇𝐞 𝐆𝐨𝐭 𝐇𝐢𝐠𝐡𝐞𝐫 - 𝐑𝐚𝐫𝐢𝐭𝐲 𝐂𝐡𝐚𝐫𝐚𝐜𝐭𝐞𝐫 💗💗\n\n"
+                f"Character - {html.escape(str(card.get('name') or 'N/A'))}\n"
+                f"ID - <code>{html.escape(str(card.get('card_id') or 'N/A'))}</code>\n"
+                f"Rarity - {rarity_emoji} {html.escape(get_rarity_name(card.get('rarity')))}\n"
+                f"Collection - {html.escape(str(collection))}\n"
                 f"Drop Time - {drop_time}"
             )
             if card.get('type') == 'photo':
