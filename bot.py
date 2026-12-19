@@ -11,6 +11,7 @@ import html
 import math
 import unicodedata
 import uuid
+import contextvars
 import asyncpg
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, InputMediaPhoto, InputMediaVideo, InlineQueryResultCachedPhoto, InlineQueryResultCachedVideo, ChatPermissions, CopyTextButton, Bot, Message, CallbackQuery
 from telegram.error import TelegramError, NetworkError, TimedOut
@@ -83,18 +84,35 @@ def _mono_visible_text(value):
 _original_bot_send_message = Bot.send_message
 async def _mono_bot_send_message(self, *args, **kwargs):
     if len(args) >= 2:
+        args = (args[0], _apply_custom_emoji_replacements(args[1]), *args[2:])
         args = (args[0], _mono_visible_text(args[1]), *args[2:])
     elif "text" in kwargs:
-        kwargs["text"] = _mono_visible_text(kwargs["text"])
+        kwargs["text"] = _mono_visible_text(_apply_custom_emoji_replacements(kwargs["text"]))
     return await _original_bot_send_message(self, *args, **kwargs)
 Bot.send_message = _mono_bot_send_message
+
+# Captions are also used by card/media commands, so apply the same saved emoji rules.
+def _patch_caption_method(method_name):
+    original = getattr(Bot, method_name)
+    async def wrapped(self, *args, **kwargs):
+        if "caption" in kwargs and isinstance(kwargs["caption"], str):
+            kwargs["caption"] = _mono_visible_text(_apply_custom_emoji_replacements(kwargs["caption"]))
+        elif len(args) >= 3 and isinstance(args[2], str):
+            args = (*args[:2], _mono_visible_text(_apply_custom_emoji_replacements(args[2])), *args[3:])
+        return await original(self, *args, **kwargs)
+    setattr(Bot, method_name, wrapped)
+
+for _caption_method in ("send_photo", "send_video", "send_animation", "send_document", "send_audio", "send_voice", "edit_message_caption"):
+    if hasattr(Bot, _caption_method):
+        _patch_caption_method(_caption_method)
 
 _original_bot_edit_message_text = Bot.edit_message_text
 async def _mono_bot_edit_message_text(self, *args, **kwargs):
     if len(args) >= 2:
+        args = (args[0], _apply_custom_emoji_replacements(args[1]), *args[2:])
         args = (args[0], _mono_visible_text(args[1]), *args[2:])
     elif "text" in kwargs:
-        kwargs["text"] = _mono_visible_text(kwargs["text"])
+        kwargs["text"] = _mono_visible_text(_apply_custom_emoji_replacements(kwargs["text"]))
     return await _original_bot_edit_message_text(self, *args, **kwargs)
 Bot.edit_message_text = _mono_bot_edit_message_text
 
@@ -160,9 +178,181 @@ async def _safe_reply_video(message, *args, **kwargs):
     return await message.reply_video(*args, **kwargs)
 
 
+def _custom_emoji_html(emoji_id: str, fallback: str) -> str:
+    """Return Telegram HTML for a premium custom emoji."""
+    safe_id = html.escape(str(emoji_id), quote=True)
+    safe_fallback = html.escape(str(fallback or "⭐"), quote=False)
+    return f'<tg-emoji emoji-id="{safe_id}">{safe_fallback}</tg-emoji>'
+
+
+def _apply_custom_emoji_replacements(value):
+    """Apply global rarity replacements and the active command's replacements."""
+    if not isinstance(value, str) or not value:
+        return value
+    result = value
+    # Longest old emoji first prevents partial overlap between emoji sequences.
+    for old_emoji, emoji_id in sorted(_RARITY_EMOJI_REPLACEMENTS.items(), key=lambda x: len(x[0]), reverse=True):
+        result = result.replace(old_emoji, _custom_emoji_html(emoji_id, old_emoji))
+    command = _EMOJI_COMMAND.get()
+    if command:
+        mapping = _COMMAND_EMOJI_REPLACEMENTS.get(command, {})
+        for old_emoji, emoji_id in sorted(mapping.items(), key=lambda x: len(x[0]), reverse=True):
+            result = result.replace(old_emoji, _custom_emoji_html(emoji_id, old_emoji))
+    return result
+
+
+async def _load_emoji_replacement_settings():
+    global _RARITY_EMOJI_REPLACEMENTS, _COMMAND_EMOJI_REPLACEMENTS
+    if not db_pool:
+        return
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch("SELECT key, value FROM settings WHERE key LIKE 'premium_rarity:%' OR key LIKE 'premium_command:%'")
+    rarity, commands = {}, {}
+    for row in rows:
+        key, value = row["key"], row["value"]
+        try:
+            data = json.loads(value or "{}")
+        except Exception:
+            continue
+        if key.startswith("premium_rarity:"):
+            rarity[key.split(":", 1)[1]] = str(data.get("emoji_id", ""))
+        elif key.startswith("premium_command:"):
+            command = key.split(":", 1)[1]
+            replacements = data.get("replacements")
+            if isinstance(replacements, dict):
+                commands[command] = {str(old): str(eid) for old, eid in replacements.items()}
+            elif data.get("old") and data.get("emoji_id"):
+                commands[command] = {str(data["old"]): str(data["emoji_id"])}
+    _RARITY_EMOJI_REPLACEMENTS = {k: v for k, v in rarity.items() if k and v}
+    _COMMAND_EMOJI_REPLACEMENTS = {k: {old: eid for old, eid in v.items() if old and eid} for k, v in commands.items()}
+
+
+def _premium_emoji_id(message):
+    if not message:
+        return None
+    entities = list(getattr(message, "entities", None) or []) + list(getattr(message, "caption_entities", None) or [])
+    for entity in entities:
+        if getattr(entity, "type", None) == "custom_emoji" and getattr(entity, "custom_emoji_id", None):
+            return str(entity.custom_emoji_id)
+    return None
+
+
+async def _emoji_admin_allowed(user_id: int) -> bool:
+    if user_id == ADMIN_ID:
+        return True
+    if not db_pool:
+        return False
+    async with db_pool.acquire() as conn:
+        return bool(await conn.fetchval("SELECT EXISTS(SELECT 1 FROM premium_emoji_admins WHERE user_id=$1)", user_id))
+
+
+async def _emoji_admin_gate(update: Update) -> bool:
+    user = update.effective_user
+    if not user or not await _emoji_admin_allowed(user.id):
+        return False
+    return True
+
+
+async def padmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, msg = update.effective_user, update.effective_message
+    if not user or user.id != ADMIN_ID:
+        return
+    if not context.args or not context.args[0].isdigit():
+        return await _safe_reply_text(msg, "Usage: /padmin user_id")
+    target = int(context.args[0])
+    if target == ADMIN_ID:
+        return await _safe_reply_text(msg, "The bot owner is already an admin.")
+    async with db_pool.acquire() as conn:
+        await conn.execute("INSERT INTO premium_emoji_admins(user_id, added_by) VALUES($1,$2) ON CONFLICT(user_id) DO NOTHING", target, user.id)
+    await _safe_reply_text(msg, f"✅ Premium emoji admin added: <code>{target}</code>", parse_mode="HTML")
+
+
+async def cadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, msg = update.effective_user, update.effective_message
+    if not user or user.id != ADMIN_ID:
+        return
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch("SELECT user_id FROM premium_emoji_admins ORDER BY added_at, user_id")
+    lines = ["🛡️ <b>Premium Emoji Admins</b>", f"Owner: <code>{ADMIN_ID}</code>"]
+    lines.extend(f"• <code>{row['user_id']}</code>" for row in rows)
+    await _safe_reply_text(msg, "\n".join(lines), parse_mode="HTML")
+
+
+async def punadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, msg = update.effective_user, update.effective_message
+    if not user or user.id != ADMIN_ID:
+        return
+    if not context.args or not context.args[0].isdigit():
+        return await _safe_reply_text(msg, "Usage: /punadmin user_id")
+    target = int(context.args[0])
+    if target == ADMIN_ID:
+        return await _safe_reply_text(msg, "❌ The bot owner cannot be removed.")
+    async with db_pool.acquire() as conn:
+        result = await conn.execute("DELETE FROM premium_emoji_admins WHERE user_id=$1", target)
+    await _safe_reply_text(msg, "✅ Admin removed." if result.endswith("1") else "That user is not a premium emoji admin.")
+
+
+async def rarity_emoji_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, msg = update.effective_user, update.effective_message
+    if not user or not await _emoji_admin_allowed(user.id):
+        return
+    replied = msg.reply_to_message if msg else None
+    emoji_id = _premium_emoji_id(replied)
+    old_emoji = " ".join(context.args).strip()
+    if not emoji_id or not old_emoji:
+        return await _safe_reply_text(msg, "Reply to a Premium Emoji with /rarity OLD_EMOJI")
+    async with db_pool.acquire() as conn:
+        await conn.execute("INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", "premium_rarity:" + old_emoji, json.dumps({"emoji_id": emoji_id}))
+    _RARITY_EMOJI_REPLACEMENTS[old_emoji] = emoji_id
+    await _safe_reply_text(msg, "✅ This rarity emoji has been replaced everywhere it appears.")
+
+
+async def change_emoji_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, msg = update.effective_user, update.effective_message
+    if not user or not await _emoji_admin_allowed(user.id):
+        return
+    emoji_id = _premium_emoji_id(msg.reply_to_message if msg else None)
+    old_emoji = " ".join(context.args).strip()
+    if not emoji_id or not old_emoji:
+        return await _safe_reply_text(msg, "Reply to a Premium Emoji with /change OLD_EMOJI")
+    _PENDING_EMOJI_CHANGE[user.id] = {"old": old_emoji, "emoji_id": emoji_id}
+    await _safe_reply_text(msg, "Which command should be changed? Send its command name, for example /tkc or /tcard.")
+
+
+async def emoji_change_target_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg, user = update.effective_message, update.effective_user
+    if not msg or not user or not msg.text or user.id not in _PENDING_EMOJI_CHANGE:
+        return
+    if not await _emoji_admin_allowed(user.id):
+        _PENDING_EMOJI_CHANGE.pop(user.id, None)
+        return
+    target = msg.text.strip().split()[0].lower()
+    if not target.startswith("/") or not re.fullmatch(r"/[a-z0-9_]{1,32}", target):
+        return await _safe_reply_text(msg, "Send a valid command such as /tkc or /tcard.")
+    pending = _PENDING_EMOJI_CHANGE.pop(user.id)
+    # Friendly selector aliases: /tkc targets the existing /kc command,
+    # and /tcard targets the existing /card command.
+    command = {"tkc": "kc", "tcard": "card"}.get(target[1:], target[1:])
+    mapping = dict(_COMMAND_EMOJI_REPLACEMENTS.get(command, {}))
+    mapping[pending["old"]] = pending["emoji_id"]
+    async with db_pool.acquire() as conn:
+        await conn.execute("INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", "premium_command:" + command, json.dumps({"replacements": mapping}))
+    _COMMAND_EMOJI_REPLACEMENTS[command] = mapping
+    await _safe_reply_text(msg, f"✅ Emoji replacement saved for /{html.escape(target[1:])} (applies to /{html.escape(command)}).", parse_mode="HTML")
+    raise ApplicationHandlerStop
+
+
 # Environment Variables
 TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "7940553702"))
+
+# Premium custom-emoji replacement state. Loaded from PostgreSQL during startup.
+_EMOJI_COMMAND = contextvars.ContextVar("emoji_replacement_command", default=None)
+_RARITY_EMOJI_REPLACEMENTS = {}
+_COMMAND_EMOJI_REPLACEMENTS = {}
+_PENDING_EMOJI_CHANGE = {}
+_EMOJI_FALLBACKS = {}
+
 
 # Commands reserved for the single main bot admin. Unauthorized users are
 # stopped silently before their command handler can send any reply.
@@ -420,6 +610,11 @@ async def _init_db_once():
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT
+            );
+            CREATE TABLE IF NOT EXISTS premium_emoji_admins (
+                user_id BIGINT PRIMARY KEY,
+                added_by BIGINT NOT NULL,
+                added_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
             CREATE TABLE IF NOT EXISTS cards (
                 card_id TEXT PRIMARY KEY,
@@ -747,7 +942,7 @@ async def init_db():
 
 
 def get_rarity_emoji(r):
-    return {
+    fallback = {
         'KNFT': "💠",
         'Beyond': "🪞",
         'Kryora': "✨",
@@ -760,6 +955,9 @@ def get_rarity_emoji(r):
         'Hoshi': "🟣",
         'Ten': "🔵",
     }.get(r, "🔵")
+    # Keep the fallback glyph here; the outgoing-message layer converts it
+    # into Telegram's <tg-emoji> entity using the saved custom emoji ID.
+    return fallback
 
 
 def get_rarity_name(r):
@@ -7977,6 +8175,7 @@ async def group_added_log_handler(update: Update, context: ContextTypes.DEFAULT_
 async def post_init(app: Application):
     # Initialize the database. Card ownership has no per-card 3x limit.
     await init_db()
+    await _load_emoji_replacement_settings()
     app.create_task(auction_recovery_worker(app.bot))
 
 
@@ -8302,6 +8501,12 @@ def main():
     app.add_handler(CommandHandler("see", see_cmd))
     app.add_handler(CommandHandler("send", send_group_prompt_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
+    app.add_handler(CommandHandler("padmin", padmin_cmd))
+    app.add_handler(CommandHandler("cadmin", cadmin_cmd))
+    app.add_handler(CommandHandler("punadmin", punadmin_cmd))
+    app.add_handler(CommandHandler("rarity", rarity_emoji_cmd))
+    app.add_handler(CommandHandler("change", change_emoji_cmd))
+    app.add_handler(MessageHandler(filters.COMMAND, emoji_change_target_handler), group=-3)
     app.add_handler(CommandHandler("dau", dau_cmd))
     app.add_handler(CommandHandler("de", de_cmd))
     app.add_handler(CommandHandler("tranharem", transfer_harem_cmd))
@@ -8348,6 +8553,22 @@ def main():
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.VIDEO), reveal_forwarded_spawn_in_dm), group=-3)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & (~filters.COMMAND), tg_bet_amount_handler), group=-1)
     app.add_handler(MessageHandler(filters.ALL & (~filters.COMMAND), message_handler))
+
+    # Scope command-specific emoji replacements to the command currently running.
+    for handler_group in app.handlers.values():
+        for handler in handler_group:
+            if isinstance(handler, CommandHandler):
+                original_callback = handler.callback
+                command_names = handler.commands
+                command_name = next(iter(command_names), None) if command_names else None
+                if command_name:
+                    async def _scoped_callback(update, context, _callback=original_callback, _name=command_name):
+                        token = _EMOJI_COMMAND.set(str(_name).lower())
+                        try:
+                            return await _callback(update, context)
+                        finally:
+                            _EMOJI_COMMAND.reset(token)
+                    handler.callback = _scoped_callback
 
     print("🤖 Python Game Bot Running...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
