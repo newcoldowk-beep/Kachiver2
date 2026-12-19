@@ -189,16 +189,21 @@ def _apply_custom_emoji_replacements(value):
     """Apply global rarity replacements and the active command's replacements."""
     if not isinstance(value, str) or not value:
         return value
-    result = value
-    # Longest old emoji first prevents partial overlap between emoji sequences.
-    for old_emoji, emoji_id in sorted(_RARITY_EMOJI_REPLACEMENTS.items(), key=lambda x: len(x[0]), reverse=True):
-        result = result.replace(old_emoji, _custom_emoji_html(emoji_id, old_emoji))
+    # Replace visible text only, never HTML attributes, entities or existing
+    # custom-emoji elements. Apply both maps in one pass to avoid nesting.
+    mapping = dict(_RARITY_EMOJI_REPLACEMENTS)
     command = _EMOJI_COMMAND.get()
     if command:
-        mapping = _COMMAND_EMOJI_REPLACEMENTS.get(command, {})
-        for old_emoji, emoji_id in sorted(mapping.items(), key=lambda x: len(x[0]), reverse=True):
-            result = result.replace(old_emoji, _custom_emoji_html(emoji_id, old_emoji))
-    return result
+        mapping.update(_COMMAND_EMOJI_REPLACEMENTS.get(command, {}))
+    mapping = {old: eid for old, eid in mapping.items() if old and eid}
+    if not mapping:
+        return value
+    pattern = re.compile("|".join(re.escape(old) for old in sorted(mapping, key=len, reverse=True)))
+    protected = re.compile(r'(<tg-emoji\b[^>]*>.*?</tg-emoji>|<[^>]*>|&(?:#[0-9]+|#x[0-9a-fA-F]+|[a-zA-Z]+);)', re.I | re.S)
+    parts = protected.split(value)
+    for i in range(0, len(parts), 2):
+        parts[i] = pattern.sub(lambda m: _custom_emoji_html(mapping[m.group(0)], m.group(0)), parts[i])
+    return "".join(parts)
 
 
 async def _load_emoji_replacement_settings():
@@ -6941,6 +6946,40 @@ async def boom_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     }
 
 
+@restricted_command
+async def kgreset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg, user = update.effective_message, update.effective_user
+    if not msg or not user:
+        return
+    uid = user.id
+    # A dice roll already in progress must settle before it can be reset.
+    dice = [(key, game) for key, game in active_kdic_games.items() if key[1] == uid]
+    boom = active_boom_games.get(uid)
+    if any(game.get("stage") == "rolling" for _, game in dice):
+        return await _safe_reply_text(msg, "⏳ Dice ပွဲ လုပ်ဆောင်နေဆဲပါ။ ပြီးမှ Reset လုပ်ပါ။")
+    if boom and boom["lock"].locked():
+        return await _safe_reply_text(msg, "⏳ Boom ပွဲ လုပ်ဆောင်နေဆဲပါ။ ခဏစောင့်ပါ။")
+    reset = []
+    if uid in active_kslot_sessions:
+        active_kslot_sessions.pop(uid, None)
+        reset.append("Kslot")
+    for key, game in dice:
+        # Remove the session before awaiting, so old buttons cannot be reused.
+        active_kdic_games.pop(key, None)
+        amount = int(game.get("bet", 0))
+        if amount and game.get("stage") == "spin":
+            await add_coins(uid, amount)
+        reset.append("Kdic")
+    if boom:
+        async with boom["lock"]:
+            if active_boom_games.get(uid) is boom:
+                active_boom_games.pop(uid, None)
+                reset.append("Boom")
+    if not reset:
+        return await _safe_reply_text(msg, "ℹ️ Reset လုပ်ရန် မပြီးသေးသော ပွဲမရှိပါ။")
+    await _safe_reply_text(msg, "✅ Game Reset ပြီးပါပြီ။\\n" + ", ".join(reset) + "\\nအသစ်ပြန်စတင်နိုင်ပါပြီ။")
+
+
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if query and query.data and query.data.startswith("ncll_page_"):
@@ -7265,7 +7304,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await query.answer("❌ ဒီဂိမ်းကို စတင်ထားသူတစ်ယောက်တည်းသာ နှိပ်နိုင်ပါတယ်။", show_alert=True)
         key = (chat_id, owner_id)
         game = active_kdic_games.get(key)
-        if not game:
+        if not game or game.get("message_id") != query.message.message_id:
             return await query.answer("ဒီဂိမ်း သက်တမ်းကုန်သွားပါပြီ။", show_alert=True)
         action = parts[1]
         if action == "side":
@@ -7530,6 +7569,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data.startswith("kslot_bet_"):
+        session = active_kslot_sessions.get(user.id)
+        if not session or session.get("chat_id") != chat_id or session.get("message_id") != msg_id:
+            return await query.answer("ဒီပွဲ မရှိတော့ပါ။", show_alert=True)
         parts = data.split("_")
         allowed_uid = int(parts[2])
         bet_token = parts[3]
@@ -7574,6 +7616,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await query.answer("🎯 Bet selected! Choose Spin or Cancel.")
 
     if data.startswith("kslot_cancel_"):
+        session = active_kslot_sessions.get(user.id)
+        if not session or session.get("chat_id") != chat_id or session.get("message_id") != msg_id:
+            return await query.answer("ဒီပွဲ မရှိတော့ပါ။", show_alert=True)
         parts = data.split("_")
         allowed_uid = int(parts[2])
 
@@ -7597,6 +7642,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await query.answer("❌ Game cancelled. 15s cooldown applied.")
 
     if data.startswith("kslot_spin_"):
+        session = active_kslot_sessions.get(user.id)
+        if not session or session.get("chat_id") != chat_id or session.get("message_id") != msg_id:
+            return await query.answer("ဒီပွဲ မရှိတော့ပါ။", show_alert=True)
         parts = data.split("_")
         allowed_uid = int(parts[2])
         bet_amount = int(parts[3])
@@ -8477,6 +8525,7 @@ def main():
     app.add_handler(CommandHandler("kname", kname_cmd))
     app.add_handler(CommandHandler("kachi", kachi_cmd))
     app.add_handler(CommandHandler("myre", myre_cmd))
+    app.add_handler(CommandHandler("kgreset", kgreset_cmd))
     app.add_handler(CommandHandler("kslot", kslot_cmd))  
     app.add_handler(CommandHandler("kdic", kdic_cmd))
     app.add_handler(CommandHandler("kbet", kbet_cmd))
