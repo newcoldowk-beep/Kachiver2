@@ -119,27 +119,37 @@ Bot.edit_message_text = _mono_bot_edit_message_text
 _original_message_reply_text = Message.reply_text
 async def _mono_message_reply_text(self, *args, **kwargs):
     if args:
-        args = (_mono_visible_text(args[0]), *args[1:])
+        args = (_mono_visible_text(_apply_custom_emoji_replacements(args[0])), *args[1:])
     elif "text" in kwargs:
-        kwargs["text"] = _mono_visible_text(kwargs["text"])
+        kwargs["text"] = _mono_visible_text(_apply_custom_emoji_replacements(kwargs["text"]))
     return await _original_message_reply_text(self, *args, **kwargs)
 Message.reply_text = _mono_message_reply_text
 
 _original_callback_edit_message_text = CallbackQuery.edit_message_text
 async def _mono_callback_edit_message_text(self, *args, **kwargs):
     if args:
-        args = (_mono_visible_text(args[0]), *args[1:])
+        args = (_mono_visible_text(_apply_custom_emoji_replacements(args[0])), *args[1:])
     elif "text" in kwargs:
-        kwargs["text"] = _mono_visible_text(kwargs["text"])
+        kwargs["text"] = _mono_visible_text(_apply_custom_emoji_replacements(kwargs["text"]))
     return await _original_callback_edit_message_text(self, *args, **kwargs)
 CallbackQuery.edit_message_text = _mono_callback_edit_message_text
 
 _original_inline_button_init = InlineKeyboardButton.__init__
 def _mono_inline_button_init(self, *args, **kwargs):
+    # Telegram buttons use icon_custom_emoji_id rather than HTML. Only use it
+    # when supported by the installed telegram library.
+    import inspect
+    label = args[0] if args else kwargs.get("text")
+    if isinstance(label, str) and "icon_custom_emoji_id" in inspect.signature(_original_inline_button_init).parameters:
+        for old, emoji_id in sorted(_RARITY_EMOJI_REPLACEMENTS.items(), key=lambda item: len(item[0]), reverse=True):
+            if label.startswith(old) and label[len(old):].startswith(" "):
+                label = label[len(old):].lstrip()
+                kwargs.setdefault("icon_custom_emoji_id", emoji_id)
+                break
     if args:
-        args = (_mono_visible_text(args[0]), *args[1:])
+        args = (_mono_visible_text(label), *args[1:])
     elif "text" in kwargs:
-        kwargs["text"] = _mono_visible_text(kwargs["text"])
+        kwargs["text"] = _mono_visible_text(label)
     return _original_inline_button_init(self, *args, **kwargs)
 InlineKeyboardButton.__init__ = _mono_inline_button_init
 
@@ -5370,7 +5380,7 @@ async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                         photo_file_id=c['file_id'],
                         title=title,
                         description=description,
-                        caption=caption,
+                        caption=_apply_custom_emoji_replacements(caption),
                         parse_mode="HTML"
                     )
                 )
@@ -5381,7 +5391,7 @@ async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                         video_file_id=c['file_id'],
                         title=title,
                         description=description,
-                        caption=caption,
+                        caption=_apply_custom_emoji_replacements(caption),
                         parse_mode="HTML"
                     )
                 )
@@ -5435,7 +5445,7 @@ async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                         photo_file_id=c['file_id'],
                         title=title,
                         description=description,
-                        caption=caption,
+                        caption=_apply_custom_emoji_replacements(caption),
                         parse_mode="HTML"
                     )
                 )
@@ -5446,7 +5456,7 @@ async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                         video_file_id=c['file_id'],
                         title=title,
                         description=description,
-                        caption=caption,
+                        caption=_apply_custom_emoji_replacements(caption),
                         parse_mode="HTML"
                     )
                 )
