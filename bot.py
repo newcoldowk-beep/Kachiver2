@@ -14,6 +14,8 @@ import uuid
 import contextvars
 import asyncpg
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, InputMediaPhoto, InputMediaVideo, InlineQueryResultCachedPhoto, InlineQueryResultCachedVideo, ChatPermissions, CopyTextButton, Bot, Message, CallbackQuery
+from telegram import MessageEntity
+from html.parser import HTMLParser
 from telegram.error import TelegramError, NetworkError, TimedOut
 from telegram.ext import (
     Application,
@@ -140,6 +142,16 @@ def _mono_inline_button_init(self, *args, **kwargs):
     # when supported by the installed telegram library.
     import inspect
     label = args[0] if args else kwargs.get("text")
+    if isinstance(label, str):
+        scope = _INLINE_SCOPE.get() or _EMOJI_COMMAND.get()
+        scope = {"kslot": "slot", "kdic": "dic", "kboom": "boom"}.get(scope, scope)
+        for old, eid in sorted(_INLINE_REPLACEMENTS.get(scope, {}).items(), key=lambda x: len(x[0]), reverse=True):
+            if old in label:
+                import inspect
+                if "icon_custom_emoji_id" in inspect.signature(_original_inline_button_init).parameters:
+                    label = label.replace(old, "", 1).strip() or "•"
+                    kwargs["icon_custom_emoji_id"] = eid
+                break
     if isinstance(label, str) and "icon_custom_emoji_id" in inspect.signature(_original_inline_button_init).parameters:
         for old, emoji_id in sorted(_RARITY_EMOJI_REPLACEMENTS.items(), key=lambda item: len(item[0]), reverse=True):
             if label.startswith(old) and label[len(old):].startswith(" "):
@@ -216,12 +228,47 @@ def _apply_custom_emoji_replacements(value):
     return "".join(parts)
 
 
+async def inline_emoji_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, msg = update.effective_user, update.effective_message
+    if not user or not await _emoji_admin_allowed(user.id):
+        return
+    old = " ".join(context.args).strip()
+    eid = _premium_emoji_id(msg.reply_to_message if msg else None)
+    if not old or not eid:
+        return await _safe_reply_text(msg, "Reply to a Premium Emoji with /inline OLD_EMOJI")
+    _PENDING_INLINE[user.id] = (old, eid)
+    await _safe_reply_text(msg, "Which command? Send /islot, /idic, /iboom or /iCOMMAND.")
+
+
+async def inline_target_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, msg = update.effective_user, update.effective_message
+    if not user or user.id not in _PENDING_INLINE or not msg or not msg.text:
+        return
+    target = msg.text.split()[0].lower().split("@")[0]
+    if not re.fullmatch(r"/i[a-z0-9_]{1,30}", target):
+        return
+    if not await _emoji_admin_allowed(user.id):
+        _PENDING_INLINE.pop(user.id, None)
+        return
+    scope = target[2:]
+    scope = {"kslot": "slot", "kdic": "dic", "kboom": "boom"}.get(scope, scope)
+    old, eid = _PENDING_INLINE.pop(user.id)
+    mapping = dict(_INLINE_REPLACEMENTS.get(scope, {}))
+    mapping[old] = eid
+    async with db_pool.acquire() as conn:
+        await conn.execute("INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", "premium_inline:" + scope, json.dumps(mapping))
+    _INLINE_REPLACEMENTS[scope] = mapping
+    await _safe_reply_text(msg, "✅ Inline emoji saved for /" + scope)
+    raise ApplicationHandlerStop
+
+
 async def _load_emoji_replacement_settings():
     global _RARITY_EMOJI_REPLACEMENTS, _COMMAND_EMOJI_REPLACEMENTS
+    _INLINE_REPLACEMENTS.clear()
     if not db_pool:
         return
     async with db_pool.acquire() as conn:
-        rows = await conn.fetch("SELECT key, value FROM settings WHERE key LIKE 'premium_rarity:%' OR key LIKE 'premium_command:%'")
+        rows = await conn.fetch("SELECT key, value FROM settings WHERE key LIKE 'premium_rarity:%' OR key LIKE 'premium_command:%' OR key LIKE 'premium_inline:%'")
     rarity, commands = {}, {}
     for row in rows:
         key, value = row["key"], row["value"]
@@ -229,7 +276,10 @@ async def _load_emoji_replacement_settings():
             data = json.loads(value or "{}")
         except Exception:
             continue
-        if key.startswith("premium_rarity:"):
+        if key.startswith("premium_inline:"):
+            if isinstance(data, dict):
+                _INLINE_REPLACEMENTS[key.split(":", 1)[1]] = {str(k): str(v) for k, v in data.items() if k and v}
+        elif key.startswith("premium_rarity:"):
             rarity[key.split(":", 1)[1]] = str(data.get("emoji_id", ""))
         elif key.startswith("premium_command:"):
             command = key.split(":", 1)[1]
@@ -367,6 +417,9 @@ _RARITY_EMOJI_REPLACEMENTS = {}
 _COMMAND_EMOJI_REPLACEMENTS = {}
 _PENDING_EMOJI_CHANGE = {}
 _EMOJI_FALLBACKS = {}
+_INLINE_REPLACEMENTS = {}
+_PENDING_INLINE = {}
+_INLINE_SCOPE = contextvars.ContextVar("inline_emoji_scope", default=None)
 
 
 # Commands reserved for the single main bot admin. Unauthorized users are
@@ -499,7 +552,7 @@ class UserSerialUpdateProcessor(BaseUpdateProcessor):
         # group messages from the same user and appear intermittently unresponsive.
         is_command = (
             update.callback_query is None
-            and bool(re.match(r"^\s*/[A-Za-z0-9_]+(?:@[A-Za-z0-9_]+)?(?:\s|$)", message_text))
+            and bool(re.match(r"^\s*(?:/[A-Za-z0-9_]+(?:@[A-Za-z0-9_]+)?|\.k)(?:\s|$)", message_text, re.I))
         )
         lane = "command" if is_command else "other"
         lock_key = (owner_key, lane)
@@ -1440,15 +1493,14 @@ async def gift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user or not chat or chat.type not in ("group", "supergroup"):
         return
 
-    async with db_pool.acquire() as conn:
-        configured_group = await conn.fetchval(
-            "SELECT value FROM settings WHERE key = 'global_gift_group_id'"
-        )
-    if not configured_group or str(chat.id) != str(configured_group):
-        return
-
-    await register_user_group(user, chat, context)
     try:
+        async with db_pool.acquire() as conn:
+            configured_group = await conn.fetchval(
+                "SELECT value FROM settings WHERE key = 'global_gift_group_id'"
+            )
+        if not configured_group or str(chat.id) != str(configured_group):
+            return
+        await register_user_group(user, chat, context)
         async with db_pool.acquire() as conn:
             async with conn.transaction():
                 card = await get_weighted_random_card(conn)
@@ -1471,7 +1523,7 @@ async def gift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
 
         display_name = user.full_name or user.first_name or "User"
-        collection = html.escape((card.get("collection") or "N/A").strip())
+        collection = html.escape((card.get("collection") or "N/A").strip() or "N/A")
         card_name = html.escape(card.get("name") or "Unknown")
         rarity = get_rarity_display(card.get("rarity") or "Ten")
         caption = (
@@ -1986,7 +2038,7 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None,
 
     rarity_emoji = get_rarity_emoji(card.get('rarity') or 'Ten')
     caption = (
-        f"{rarity_emoji} 𝗞𝗮𝗰𝗵𝗶 𝗖𝗵𝗮𝗿𝗮𝗰𝘁𝗲𝗿 𝗛𝗮𝘀 𝗦𝗽𝗮𝘄𝗻𝗲𝗱 𝗜𝗻 𝗧𝗵𝗲 𝗖𝗵𝗮𝘁 🍁\n\n"
+        f"{rarity_emoji} Kachi Character Has Spawned In The Chat 🍁\n\n"
         "𝙵ᴀsᴛ ᴛᴏ ᴄᴀᴛᴄʜ ᴛʜɪs ᴄʜᴀʀᴀᴄᴛᴇʀ ғᴏʀ ʏᴏᴜʀ ʜᴀʀᴇᴍ /mm ɴᴀᴍᴇ\n\n"
         "Learn📚"
     )
@@ -2309,29 +2361,39 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         'file_id': drop['file_id'], 'rarity': drop['rarity'], 'collection': drop['collection']
     }
     rarity = get_rarity_display(card.get('rarity', 'Ten'))
-    collection = card.get('collection') or 'N/A'
-    async with db_pool.acquire() as conn:
-        collection_progress = await conn.fetchrow(
-            """SELECT
-                   (SELECT COUNT(DISTINCT c.card_id)
-                    FROM user_cards uc JOIN cards c ON c.card_id = uc.card_id
-                    WHERE uc.user_id = $1 AND uc.amount > 0
-                      AND COALESCE(NULLIF(TRIM(c.collection), ''), 'N/A') = $2) AS owned,
-                   (SELECT COUNT(*)
-                    FROM cards c
-                    WHERE COALESCE(NULLIF(TRIM(c.collection), ''), 'N/A') = $2) AS total""",
-            user.id, collection
-        )
-    collection_count = int(collection_progress['owned'] or 0) if collection_progress else 0
-    collection_total = int(collection_progress['total'] or 0) if collection_progress else 0
+    collection = (card.get('collection') or 'N/A').strip() or 'N/A'
+    collection_count = 0
+    collection_total = 0
+    try:
+        async with db_pool.acquire() as conn:
+            collection_progress = await conn.fetchrow(
+                """SELECT
+                       (SELECT COUNT(DISTINCT c.card_id)
+                        FROM user_cards uc JOIN cards c ON c.card_id = uc.card_id
+                        WHERE uc.user_id = $1 AND uc.amount > 0
+                          AND COALESCE(NULLIF(TRIM(c.collection), ''), 'N/A') = $2) AS owned,
+                       (SELECT COUNT(*)
+                        FROM cards c
+                        WHERE COALESCE(NULLIF(TRIM(c.collection), ''), 'N/A') = $2) AS total""",
+                user.id, collection
+            )
+        collection_count = int(collection_progress['owned'] or 0) if collection_progress else 0
+        collection_total = int(collection_progress['total'] or 0) if collection_progress else 0
+        collection_label = f"{collection} ({collection_count}/{collection_total})"
+    except Exception as progress_error:
+        print(f"Catch collection progress unavailable: {type(progress_error).__name__}: {progress_error}")
     collection_label = f"{collection} ({collection_count}/{collection_total})"
     caption = (f"🐣 Congratulations , {get_mention(user.id, user.first_name)} You got A new Character\n\n"
                f"❀Cᴀʀᴅ - {_plain_text(html.escape(card['name']))}\n         ✿ {card['card_id']}\n"
                f"❀RARITY - {rarity}\n      ✿ {html.escape(collection_label)}\n\n💰 Kachi +50")
-    async with db_pool.acquire() as conn:
-        harem_total = await conn.fetchval(
-            "SELECT COALESCE(SUM(amount), 0) FROM user_cards WHERE user_id=$1", user.id
-        ) or 0
+    harem_total = 0
+    try:
+        async with db_pool.acquire() as conn:
+            harem_total = await conn.fetchval(
+                "SELECT COALESCE(SUM(amount), 0) FROM user_cards WHERE user_id=$1", user.id
+            ) or 0
+    except Exception as count_error:
+        print(f"Catch harem count unavailable: {type(count_error).__name__}: {count_error}")
     keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(f'Harem❄ ({harem_total})', switch_inline_query_current_chat=f'harem.{user.id}', style="success")]])
     try:
         if card['type'] == 'photo':
@@ -5196,7 +5258,19 @@ async def run_kslot_task(bot, chat_id, query, user_id, display_name, bet_amount)
 
 @restricted_command
 async def knft_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Show details and the top eight owners of a KNFT card."""
+    """Show KNFT details, or replace its emoji when replying to a premium emoji."""
+    msg = update.effective_message
+    replied = msg.reply_to_message if msg else None
+    emoji_id = _premium_emoji_id(replied)
+    if emoji_id:
+        user = update.effective_user
+        if not user or not await _emoji_admin_allowed(user.id):
+            return
+        old_emoji = "💠"
+        async with db_pool.acquire() as conn:
+            await conn.execute("INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", "premium_rarity:" + old_emoji, json.dumps({"emoji_id": emoji_id}))
+        _RARITY_EMOJI_REPLACEMENTS[old_emoji] = emoji_id
+        return await _safe_reply_text(msg, "✅ KNFT premium emoji updated.")
     if not await check_force_join(update, context):
         return
     msg = update.effective_message
@@ -5325,6 +5399,44 @@ async def ksearch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ])
     await _safe_reply_text(update.effective_message, text, parse_mode="HTML", reply_markup=keyboard)
 
+def _inline_caption_entities(markup):
+    """Convert inline-result HTML to explicit Telegram entities (UTF-16 offsets)."""
+    class CaptionParser(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.text = ""
+            self.entities = []
+            self.stack = []
+
+        def handle_data(self, data):
+            self.text += data
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag in ("tg-emoji", "a", "code", "b", "i"):
+                self.stack.append((tag, len(self.text.encode("utf-16-le")) // 2, attrs))
+
+        def handle_endtag(self, tag):
+            if not self.stack or self.stack[-1][0] != tag:
+                return
+            _, start, attrs = self.stack.pop()
+            length = len(self.text.encode("utf-16-le")) // 2 - start
+            if not length:
+                return
+            kind = {"tg-emoji": "custom_emoji", "a": "text_link", "code": "code", "b": "bold", "i": "italic"}[tag]
+            kwargs = {}
+            if tag == "tg-emoji":
+                kwargs["custom_emoji_id"] = attrs.get("emoji-id")
+            elif tag == "a":
+                kwargs["url"] = attrs.get("href")
+            self.entities.append(MessageEntity(type=kind, offset=start, length=length, **kwargs))
+
+    parser = CaptionParser()
+    parser.feed(_apply_custom_emoji_replacements(markup))
+    parser.close()
+    return parser.text, parser.entities
+
+
 async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.inline_query
     text = query.query.strip()
@@ -5373,6 +5485,8 @@ async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYP
 
 ⌘ Global Drops - {global_drop_count}"""
 
+            caption_text, caption_entities = _inline_caption_entities(caption)
+
             if c['type'] == 'photo':
                 results.append(
                     InlineQueryResultCachedPhoto(
@@ -5380,8 +5494,8 @@ async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                         photo_file_id=c['file_id'],
                         title=title,
                         description=description,
-                        caption=_apply_custom_emoji_replacements(caption),
-                        parse_mode="HTML"
+                        caption=caption_text,
+                        caption_entities=caption_entities
                     )
                 )
             else:
@@ -5391,8 +5505,8 @@ async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                         video_file_id=c['file_id'],
                         title=title,
                         description=description,
-                        caption=_apply_custom_emoji_replacements(caption),
-                        parse_mode="HTML"
+                        caption=caption_text,
+                        caption_entities=caption_entities
                     )
                 )
     else:
@@ -5438,6 +5552,8 @@ async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYP
 
 ⌘ Global Drops - {global_drop_count}"""
             
+            caption_text, caption_entities = _inline_caption_entities(caption)
+
             if c['type'] == 'photo':
                 results.append(
                     InlineQueryResultCachedPhoto(
@@ -5445,8 +5561,8 @@ async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                         photo_file_id=c['file_id'],
                         title=title,
                         description=description,
-                        caption=_apply_custom_emoji_replacements(caption),
-                        parse_mode="HTML"
+                        caption=caption_text,
+                        caption_entities=caption_entities
                     )
                 )
             else:
@@ -5456,8 +5572,8 @@ async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                         video_file_id=c['file_id'],
                         title=title,
                         description=description,
-                        caption=_apply_custom_emoji_replacements(caption),
-                        parse_mode="HTML"
+                        caption=caption_text,
+                        caption_entities=caption_entities
                     )
                 )
 
@@ -8607,7 +8723,16 @@ def main():
     app.add_handler(CommandHandler("umute", umute_cmd))
     app.add_handler(CommandHandler("unban", unban_cmd))
 
-    app.add_handler(CallbackQueryHandler(callback_handler))
+    async def scoped_callback(update, context):
+        data = (update.callback_query.data or "").lower()
+        prefix = data.split("_", 1)[0]
+        scope = {"kslot": "slot", "kdic": "dic", "kboom": "boom"}.get(prefix, prefix)
+        token = _INLINE_SCOPE.set(scope)
+        try:
+            return await callback_handler(update, context)
+        finally:
+            _INLINE_SCOPE.reset(token)
+    app.add_handler(CallbackQueryHandler(scoped_callback))
     app.add_handler(InlineQueryHandler(inline_query_handler))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.VIDEO), reveal_forwarded_spawn_in_dm), group=-3)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & (~filters.COMMAND), tg_bet_amount_handler), group=-1)
