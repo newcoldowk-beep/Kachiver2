@@ -1651,59 +1651,43 @@ async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("Harem❄", switch_inline_query_current_chat=f"harem.{user.id}", style="success")]
     ])
-    # Telegram media captions are limited; send a concise caption and always
-    # fall back to a plain text result so a successful /pre is never silent.
-    delivered = False
-    safe_caption = caption_text
-    if len(safe_caption) > 950:
-        safe_caption = (
-            f"🎗 Congratulations, {get_mention(user.id, display_name)}! You got a new character.\\n\\n"
-            f"🍀 Name - {html.escape(str(card.get('name') or 'Unknown'))}\\n"
-            f"🍀 ID - <code>{html.escape(str(card.get('card_id') or 'N/A'))}</code>\\n"
-            f"🌟 Rarity - {r_display}\\n"
-            f"📚 Collection - {html.escape(str(col_name))}\\n"
-            f"💰 Kachi Value - {coin_value}\\n"
-            f"❄ Check /kc"
-        )
+    # /pre now delivers a text-only result; no card photo/video is sent.
+    rarity_emoji = get_rarity_emoji(r)
+    pre_result_text = (
+        f"🦧 Congratulations, {get_mention(user.id, display_name)} You Got A New Characters in Pre 💥\n\n"
+        f"🗾 {html.escape(str(card.get('name') or 'Unknown'))}\n"
+        f"🔭 {html.escape(str(card.get('card_id') or 'N/A'))}\n"
+        f"🧣 RARITY - {rarity_emoji}\n"
+        f"🎬 {html.escape(str(col_name))}\n"
+        f"🎒 Kachi Value - {html.escape(str(coin_value))}   🌍 Global Drops - {global_drop_count}"
+    )
     try:
-        if card.get('type') == 'photo':
-            await _safe_reply_photo(
-                msg, photo=card['file_id'], caption=safe_caption,
-                parse_mode="HTML", reply_markup=keyboard
-            )
-        elif card.get('type') == 'video':
-            await _safe_reply_video(
-                msg, video=card['file_id'], caption=safe_caption,
-                parse_mode="HTML", reply_markup=keyboard
-            )
-        else:
-            raise ValueError(f"Unsupported card media type: {card.get('type')!r}")
-        delivered = True
-    except Exception as media_error:
-        print(f"/pre media delivery failed for card {card.get('card_id')}: {type(media_error).__name__}: {media_error}")
-
-    if not delivered:
+        await context.bot.send_message(
+            chat_id=chat.id,
+            text=pre_result_text,
+            parse_mode="HTML",
+            reply_markup=keyboard,
+            reply_to_message_id=msg.message_id,
+            allow_sending_without_reply=True
+        )
+    except Exception as send_error:
+        print(f"/pre text delivery failed for card {card.get('card_id')}: {type(send_error).__name__}: {send_error}")
         try:
-            # Text messages allow more room than media captions.
-            await _safe_reply_text(
-                msg, caption_text[:3900], parse_mode="HTML", reply_markup=keyboard
+            await context.bot.send_message(
+                chat_id=chat.id,
+                text=(
+                    f"🦧 Congratulations, {display_name} You Got A New Characters in Pre 💥\n"
+                    f"🗾 {card.get('name') or 'Unknown'}\n"
+                    f"🔭 {card.get('card_id') or 'N/A'}\n"
+                    f"🧣 RARITY - {rarity_emoji}\n"
+                    f"🎬 {col_name}\n"
+                    f"🎒 Kachi Value - {coin_value}   🌍 Global Drops - {global_drop_count}"
+                ),
+                reply_to_message_id=msg.message_id,
+                allow_sending_without_reply=True
             )
-            delivered = True
-        except Exception as text_error:
-            print(f"/pre text delivery failed for card {card.get('card_id')}: {type(text_error).__name__}: {text_error}")
-            try:
-                await context.bot.send_message(
-                    chat_id=chat.id,
-                    text=(
-                        f"🎉 {html.escape(str(display_name))}, /pre အောင်မြင်ပါတယ်။ "
-                        f"ကတ် {html.escape(str(card.get('name') or 'Unknown'))} "
-                        f"({html.escape(str(card.get('card_id') or 'N/A'))}) ကို Harem ထဲထည့်ပြီးပါပြီ။"
-                    ),
-                    reply_to_message_id=msg.message_id,
-                    allow_sending_without_reply=True
-                )
-            except Exception as final_error:
-                print(f"/pre final confirmation failed: {type(final_error).__name__}: {final_error}")
+        except Exception as final_error:
+            print(f"/pre final confirmation failed: {type(final_error).__name__}: {final_error}")
 
 def build_start_screen_text(user):
     return f"""👋 Hello {get_mention(user.id, user.first_name)}!
@@ -2045,6 +2029,7 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None,
         try:
             quiz_msg = await context.bot.send_message(
                 chat_id, "Spawn High Rarity 🍁\nPlease Choose Correct Button 💠",
+                parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup(buttons),
                 reply_to_message_id=reply_to_message_id,
                 allow_sending_without_reply=True
@@ -2436,9 +2421,15 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as progress_error:
         print(f"Catch collection progress unavailable: {type(progress_error).__name__}: {progress_error}")
     collection_label = f"{collection} ({collection_count}/{collection_total})"
-    caption = (f"🐣 Congratulations , {get_mention(user.id, user.first_name)} You got A new Character\n\n"
-               f"❀Cᴀʀᴅ - {_plain_text(html.escape(card['name']))}\n         ✿ {card['card_id']}\n"
-               f"❀RARITY - {rarity}\n      ✿ {html.escape(collection_label)}\n\n💰 Kachi +50")
+    rarity_emoji = get_rarity_emoji(card.get('rarity', 'Ten'))
+    catch_text = (
+        f"🦃 Congratulations , {get_mention(user.id, user.first_name)} You got A new Character 🧔\n\n"
+        f"{html.escape(str(card.get('name') or 'Unknown'))}\n"
+        f"🔭 {html.escape(str(card.get('card_id') or 'N/A'))}\n"
+        f"RARITY - {rarity_emoji}\n"
+        f"🎬 {html.escape(collection_label)}\n\n"
+        f"💰 Kachi +50"
+    )
     harem_total = 0
     try:
         async with db_pool.acquire() as conn:
@@ -2449,37 +2440,32 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         print(f"Catch harem count unavailable: {type(count_error).__name__}: {count_error}")
     keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(f'Harem❄ ({harem_total})', switch_inline_query_current_chat=f'harem.{user.id}', style="success")]])
     try:
-        if card['type'] == 'photo':
-            await context.bot.send_photo(
-                chat.id, card['file_id'], caption=caption, parse_mode='HTML',
-                reply_markup=keyboard, reply_to_message_id=msg.message_id,
-                allow_sending_without_reply=True
-            )
-        else:
-            await context.bot.send_video(
-                chat.id, card['file_id'], caption=caption, parse_mode='HTML',
-                reply_markup=keyboard, reply_to_message_id=msg.message_id,
-                allow_sending_without_reply=True
-            )
+        await context.bot.send_message(
+            chat_id=chat.id,
+            text=catch_text,
+            parse_mode='HTML',
+            reply_markup=keyboard,
+            reply_to_message_id=msg.message_id,
+            allow_sending_without_reply=True
+        )
     except Exception as e:
-        print(f"Could not send claimed card media: {type(e).__name__}: {e}")
+        print(f"Could not send claimed card text: {type(e).__name__}: {e}")
         try:
-            await _safe_reply_text(msg, caption, parse_mode='HTML', reply_markup=keyboard)
-        except Exception as text_error:
-            print(f"Could not send claimed card caption: {type(text_error).__name__}: {text_error}")
-            try:
-                await context.bot.send_message(
-                    chat_id=chat.id,
-                    text=(
-                        f"🎉 {user.first_name}, ကတ်ကို အောင်မြင်စွာ ကောက်ယူပြီးပါပြီ။\\n"
-                        f"🎴 {card.get('name') or 'Unknown'} | ID: {card.get('card_id') or 'N/A'}\\n"
-                        f"💰 Kachi +50"
-                    ),
-                    reply_to_message_id=msg.message_id,
-                    allow_sending_without_reply=True
-                )
-            except Exception as final_error:
-                print(f"Final catch confirmation failed: {type(final_error).__name__}: {final_error}")
+            await context.bot.send_message(
+                chat_id=chat.id,
+                text=(
+                    f"🦃 Congratulations, {user.first_name} You got A new Character 🧔\n"
+                    f"{card.get('name') or 'Unknown'}\n"
+                    f"🔭 {card.get('card_id') or 'N/A'}\n"
+                    f"RARITY - {rarity_emoji}\n"
+                    f"🎬 {collection_label}\n"
+                    f"💰 Kachi +50"
+                ),
+                reply_to_message_id=msg.message_id,
+                allow_sending_without_reply=True
+            )
+        except Exception as final_error:
+            print(f"Final catch confirmation failed: {type(final_error).__name__}: {final_error}")
 
     # Post a separate Main Group announcement only for Supreme and Cataphract catches.
     if card.get('rarity') in ('Beyond', 'Kryora'):
@@ -2501,20 +2487,11 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"Collection - {html.escape(str(collection))}\n"
                 f"Drop Time - {drop_time}"
             )
-            if card.get('type') == 'photo':
-                await context.bot.send_photo(
-                    chat_id='@Kachi_sGroup',
-                    photo=card['file_id'],
-                    caption=high_rarity_log,
-                    parse_mode='HTML'
-                )
-            else:
-                await context.bot.send_video(
-                    chat_id='@Kachi_sGroup',
-                    video=card['file_id'],
-                    caption=high_rarity_log,
-                    parse_mode='HTML'
-                )
+            await context.bot.send_message(
+                chat_id='@Kachi_sGroup',
+                text=high_rarity_log,
+                parse_mode='HTML'
+            )
         except Exception as log_error:
             print(f"Could not send high-rarity Main Group log: {log_error}")
 
@@ -4868,11 +4845,13 @@ async def kgift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         InlineKeyboardButton("Cancel ❌", callback_data=f"gift_cancel_{sender.id}", style="danger"),
         InlineKeyboardButton("Confirm Gift 🎁", callback_data=f"gift_confirm_{sender.id}", style="success")
     ]])
-    preview = gift_cards[0]
-    if preview["type"] == "photo":
-        sent_msg = await context.bot.send_photo(chat_id=chat.id, photo=preview["file_id"], caption=text, parse_mode="HTML", reply_markup=keyboard)
-    else:
-        sent_msg = await context.bot.send_video(chat_id=chat.id, video=preview["file_id"], caption=text, parse_mode="HTML", reply_markup=keyboard)
+    # Gift confirmation is text-only; do not attach the card photo/video.
+    sent_msg = await context.bot.send_message(
+        chat_id=chat.id,
+        text=text,
+        parse_mode="HTML",
+        reply_markup=keyboard
+    )
     pending_gifts[sent_msg.message_id] = {"type": "card", "sender_id": sender.id,
         "receiver_id": receiver.id, "receiver_name": receiver.first_name, "cards": gift_cards}
 
@@ -7172,7 +7151,7 @@ async def kgreset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reset.append("Boom")
     if not reset:
         return await _safe_reply_text(msg, "ℹ️ Reset လုပ်ရန် မပြီးသေးသော ပွဲမရှိပါ။")
-    await _safe_reply_text(msg, "✅ Game Reset ပြီးပါပြီ။\\n" + ", ".join(reset) + "\\nအသစ်ပြန်စတင်နိုင်ပါပြီ။")
+    await _safe_reply_text(msg, "✅ Game Reset ပြီးပါပြီ။\n" + ", ".join(reset) + "\nအသစ်ပြန်စတင်နိုင်ပါပြီ။")
 
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -8278,12 +8257,19 @@ Reply to a user's message and use:
                 return await query.answer(str(e), show_alert=True)
 
             try:
-                if query.message.caption:
-                    await query.edit_message_caption(caption=success_text, parse_mode="HTML")
-                else:
-                    await query.edit_message_text(text=success_text, parse_mode="HTML")
-            except Exception:
-                pass
+                await query.edit_message_text(text=success_text, parse_mode="HTML")
+            except Exception as edit_error:
+                print(f"Gift confirmation message update failed: {type(edit_error).__name__}: {edit_error}")
+                try:
+                    await context.bot.send_message(
+                        chat_id=query.message.chat_id,
+                        text=success_text,
+                        parse_mode="HTML",
+                        reply_to_message_id=query.message.message_id,
+                        allow_sending_without_reply=True
+                    )
+                except Exception as send_error:
+                    print(f"Gift confirmation fallback failed: {type(send_error).__name__}: {send_error}")
             return await query.answer("Gift sent successfully!")
 
     if data.startswith("kcpage_"):
