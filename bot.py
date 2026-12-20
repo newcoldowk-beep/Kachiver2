@@ -81,15 +81,22 @@ def _mono_visible_text(value):
     converted = ''.join(converted_parts)
     return re.sub(r"\x03(.*?)\x04", lambda m: m.group(1), converted, flags=re.DOTALL)
 
-# Apply Mono styling to outgoing bot messages and inline keyboard labels only.
-# Commands, callback_data, IDs, and database values are never modified.
+# Apply Mono styling and Telegram HTML parsing to outgoing bot messages.
+# Custom emoji replacements produce <tg-emoji> HTML; Telegram must parse that
+# markup or users will see the raw tags in the chat.
+def _prepare_outgoing_text(value, kwargs):
+    replaced = _apply_custom_emoji_replacements(value)
+    if isinstance(replaced, str) and replaced != value and "<tg-emoji" in replaced:
+        if not kwargs.get("parse_mode"):
+            kwargs["parse_mode"] = "HTML"
+    return _mono_visible_text(replaced)
+
 _original_bot_send_message = Bot.send_message
 async def _mono_bot_send_message(self, *args, **kwargs):
     if len(args) >= 2:
-        args = (args[0], _apply_custom_emoji_replacements(args[1]), *args[2:])
-        args = (args[0], _mono_visible_text(args[1]), *args[2:])
+        args = (args[0], _prepare_outgoing_text(args[1], kwargs), *args[2:])
     elif "text" in kwargs:
-        kwargs["text"] = _mono_visible_text(_apply_custom_emoji_replacements(kwargs["text"]))
+        kwargs["text"] = _prepare_outgoing_text(kwargs["text"], kwargs)
     return await _original_bot_send_message(self, *args, **kwargs)
 Bot.send_message = _mono_bot_send_message
 
@@ -98,9 +105,9 @@ def _patch_caption_method(method_name):
     original = getattr(Bot, method_name)
     async def wrapped(self, *args, **kwargs):
         if "caption" in kwargs and isinstance(kwargs["caption"], str):
-            kwargs["caption"] = _mono_visible_text(_apply_custom_emoji_replacements(kwargs["caption"]))
+            kwargs["caption"] = _prepare_outgoing_text(kwargs["caption"], kwargs)
         elif len(args) >= 3 and isinstance(args[2], str):
-            args = (*args[:2], _mono_visible_text(_apply_custom_emoji_replacements(args[2])), *args[3:])
+            args = (*args[:2], _prepare_outgoing_text(args[2], kwargs), *args[3:])
         return await original(self, *args, **kwargs)
     setattr(Bot, method_name, wrapped)
 
@@ -111,28 +118,27 @@ for _caption_method in ("send_photo", "send_video", "send_animation", "send_docu
 _original_bot_edit_message_text = Bot.edit_message_text
 async def _mono_bot_edit_message_text(self, *args, **kwargs):
     if len(args) >= 2:
-        args = (args[0], _apply_custom_emoji_replacements(args[1]), *args[2:])
-        args = (args[0], _mono_visible_text(args[1]), *args[2:])
+        args = (args[0], _prepare_outgoing_text(args[1], kwargs), *args[2:])
     elif "text" in kwargs:
-        kwargs["text"] = _mono_visible_text(_apply_custom_emoji_replacements(kwargs["text"]))
+        kwargs["text"] = _prepare_outgoing_text(kwargs["text"], kwargs)
     return await _original_bot_edit_message_text(self, *args, **kwargs)
 Bot.edit_message_text = _mono_bot_edit_message_text
 
 _original_message_reply_text = Message.reply_text
 async def _mono_message_reply_text(self, *args, **kwargs):
     if args:
-        args = (_mono_visible_text(_apply_custom_emoji_replacements(args[0])), *args[1:])
+        args = (_prepare_outgoing_text(args[0], kwargs), *args[1:])
     elif "text" in kwargs:
-        kwargs["text"] = _mono_visible_text(_apply_custom_emoji_replacements(kwargs["text"]))
+        kwargs["text"] = _prepare_outgoing_text(kwargs["text"], kwargs)
     return await _original_message_reply_text(self, *args, **kwargs)
 Message.reply_text = _mono_message_reply_text
 
 _original_callback_edit_message_text = CallbackQuery.edit_message_text
 async def _mono_callback_edit_message_text(self, *args, **kwargs):
     if args:
-        args = (_mono_visible_text(_apply_custom_emoji_replacements(args[0])), *args[1:])
+        args = (_prepare_outgoing_text(args[0], kwargs), *args[1:])
     elif "text" in kwargs:
-        kwargs["text"] = _mono_visible_text(_apply_custom_emoji_replacements(kwargs["text"]))
+        kwargs["text"] = _prepare_outgoing_text(kwargs["text"], kwargs)
     return await _original_callback_edit_message_text(self, *args, **kwargs)
 CallbackQuery.edit_message_text = _mono_callback_edit_message_text
 
@@ -156,7 +162,10 @@ def _mono_inline_button_init(self, *args, **kwargs):
         for old, emoji_id in sorted(_RARITY_EMOJI_REPLACEMENTS.items(), key=lambda item: len(item[0]), reverse=True):
             if label.startswith(old) and label[len(old):].startswith(" "):
                 label = label[len(old):].lstrip()
-                kwargs.setdefault("icon_custom_emoji_id", emoji_id)
+                if str(emoji_id).isdigit():
+                    kwargs.setdefault("icon_custom_emoji_id", str(emoji_id))
+                else:
+                    label = str(emoji_id) + " " + label
                 break
     if args:
         args = (_mono_visible_text(label), *args[1:])
@@ -173,7 +182,7 @@ def _wrap_caption_method(cls, method_name):
         return
     async def wrapped(self, *args, **kwargs):
         if "caption" in kwargs and kwargs["caption"] is not None:
-            kwargs["caption"] = _mono_visible_text(kwargs["caption"])
+            kwargs["caption"] = _prepare_outgoing_text(kwargs["caption"], kwargs)
         return await original(self, *args, **kwargs)
     setattr(cls, method_name, wrapped)
 
@@ -224,7 +233,7 @@ def _apply_custom_emoji_replacements(value):
     protected = re.compile(r'(<tg-emoji\b[^>]*>.*?</tg-emoji>|<[^>]*>|&(?:#[0-9]+|#x[0-9a-fA-F]+|[a-zA-Z]+);)', re.I | re.S)
     parts = protected.split(value)
     for i in range(0, len(parts), 2):
-        parts[i] = pattern.sub(lambda m: _custom_emoji_html(mapping[m.group(0)], m.group(0)), parts[i])
+        parts[i] = pattern.sub(lambda m: _render_emoji_replacement(mapping[m.group(0)], m.group(0)), parts[i])
     return "".join(parts)
 
 
@@ -302,6 +311,27 @@ def _premium_emoji_id(message):
     return None
 
 
+def _emoji_replacement_from_message(message):
+    """Return a custom-emoji ID or a normal emoji string from a replied message."""
+    if not message:
+        return None
+    custom_id = _premium_emoji_id(message)
+    if custom_id:
+        return custom_id
+    value = (getattr(message, "text", None) or getattr(message, "caption", None) or "").strip()
+    if not value or any(ch.isspace() for ch in value):
+        return None
+    return value
+
+
+def _render_emoji_replacement(emoji_id_or_text, fallback):
+    """Render stored premium IDs as Telegram HTML and normal emojis as plain text."""
+    value = str(emoji_id_or_text or "")
+    if value.isdigit():
+        return _custom_emoji_html(value, fallback)
+    return value
+
+
 async def _emoji_admin_allowed(user_id: int) -> bool:
     if user_id == ADMIN_ID:
         return True
@@ -362,25 +392,29 @@ async def rarity_emoji_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user or not await _emoji_admin_allowed(user.id):
         return
     replied = msg.reply_to_message if msg else None
-    emoji_id = _premium_emoji_id(replied)
+    replacement = _emoji_replacement_from_message(replied)
     old_emoji = " ".join(context.args).strip()
-    if not emoji_id or not old_emoji:
-        return await _safe_reply_text(msg, "Reply to a Premium Emoji with /rarity OLD_EMOJI")
+    if not replacement or not old_emoji:
+        return await _safe_reply_text(msg, "Reply to a Premium or normal Emoji with /rarity OLD_EMOJI")
     async with db_pool.acquire() as conn:
-        await conn.execute("INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", "premium_rarity:" + old_emoji, json.dumps({"emoji_id": emoji_id}))
-    _RARITY_EMOJI_REPLACEMENTS[old_emoji] = emoji_id
-    await _safe_reply_text(msg, "✅ This rarity emoji has been replaced everywhere it appears.")
+        await conn.execute(
+            "INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+            "premium_rarity:" + old_emoji,
+            json.dumps({"emoji_id": replacement})
+        )
+    _RARITY_EMOJI_REPLACEMENTS[old_emoji] = replacement
+    await _safe_reply_text(msg, "✅ Rarity emoji replacement saved everywhere it appears.")
 
 
 async def change_emoji_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user, msg = update.effective_user, update.effective_message
     if not user or not await _emoji_admin_allowed(user.id):
         return
-    emoji_id = _premium_emoji_id(msg.reply_to_message if msg else None)
+    replacement = _emoji_replacement_from_message(msg.reply_to_message if msg else None)
     old_emoji = " ".join(context.args).strip()
-    if not emoji_id or not old_emoji:
-        return await _safe_reply_text(msg, "Reply to a Premium Emoji with /change OLD_EMOJI")
-    _PENDING_EMOJI_CHANGE[user.id] = {"old": old_emoji, "emoji_id": emoji_id}
+    if not replacement or not old_emoji:
+        return await _safe_reply_text(msg, "Reply to a Premium or normal Emoji with /change OLD_EMOJI")
+    _PENDING_EMOJI_CHANGE[user.id] = {"old": old_emoji, "emoji_id": replacement}
     await _safe_reply_text(msg, "Which command should be changed? Send its command name, for example /tkc or /tcard.")
 
 
@@ -2029,7 +2063,6 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None,
         try:
             quiz_msg = await context.bot.send_message(
                 chat_id, "Spawn High Rarity 🍁\nPlease Choose Correct Button 💠",
-                parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup(buttons),
                 reply_to_message_id=reply_to_message_id,
                 allow_sending_without_reply=True
@@ -2430,21 +2463,11 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🎬 {html.escape(collection_label)}\n\n"
         f"💰 Kachi +50"
     )
-    harem_total = 0
-    try:
-        async with db_pool.acquire() as conn:
-            harem_total = await conn.fetchval(
-                "SELECT COALESCE(SUM(amount), 0) FROM user_cards WHERE user_id=$1", user.id
-            ) or 0
-    except Exception as count_error:
-        print(f"Catch harem count unavailable: {type(count_error).__name__}: {count_error}")
-    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(f'Harem❄ ({harem_total})', switch_inline_query_current_chat=f'harem.{user.id}', style="success")]])
     try:
         await context.bot.send_message(
             chat_id=chat.id,
             text=catch_text,
             parse_mode='HTML',
-            reply_markup=keyboard,
             reply_to_message_id=msg.message_id,
             allow_sending_without_reply=True
         )
@@ -8735,6 +8758,7 @@ def main():
     app.add_handler(CommandHandler("cadmin", cadmin_cmd))
     app.add_handler(CommandHandler("punadmin", punadmin_cmd))
     app.add_handler(CommandHandler("rarity", rarity_emoji_cmd))
+    app.add_handler(CommandHandler("rariry", rarity_emoji_cmd))
     app.add_handler(CommandHandler("change", change_emoji_cmd))
     app.add_handler(MessageHandler(filters.COMMAND, emoji_change_target_handler), group=-3)
     app.add_handler(CommandHandler("dau", dau_cmd))
