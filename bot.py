@@ -1070,7 +1070,9 @@ async def get_weighted_random_card(conn):
     """Pick an unlocked non-KNFT card using the shared drop probabilities."""
     rows = await conn.fetch(
         "SELECT card_id, name, type, file_id, rarity, collection, is_locked "
-        "FROM cards WHERE is_locked = FALSE AND rarity <> 'KNFT'"
+        "FROM cards WHERE is_locked = FALSE AND rarity <> 'KNFT' "
+        "AND file_id IS NOT NULL AND type IN ('photo', 'video') "
+        "AND name IS NOT NULL AND TRIM(name) <> ''"
     )
     if not rows:
         return None
@@ -1635,11 +1637,11 @@ async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     caption_text = f"""🎗 Congratulations , {get_mention(user.id, display_name)} You Got A New Character in Pre 
 
 ▰▰▱▱▰▰▱▱
-🍀 Name - {card['name']}
-    🍀  ID - <code>{card['card_id']}</code> 
+🍀 Name - {html.escape(str(card.get('name') or 'Unknown'))}
+    🍀  ID - <code>{html.escape(str(card.get('card_id') or 'N/A'))}</code> 
 
 🌟 Rarity - {r_display}
-📚 Collection - {col_name}
+📚 Collection - {html.escape(str(col_name))}
 🩸 Kachi Value ({coin_value})
    🐠 Global Drops - {global_drop_count} 
 
@@ -1649,16 +1651,59 @@ async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("Harem❄", switch_inline_query_current_chat=f"harem.{user.id}", style="success")]
     ])
-    if card['type'] == 'photo':
+    # Telegram media captions are limited; send a concise caption and always
+    # fall back to a plain text result so a successful /pre is never silent.
+    delivered = False
+    safe_caption = caption_text
+    if len(safe_caption) > 950:
+        safe_caption = (
+            f"🎗 Congratulations, {get_mention(user.id, display_name)}! You got a new character.\\n\\n"
+            f"🍀 Name - {html.escape(str(card.get('name') or 'Unknown'))}\\n"
+            f"🍀 ID - <code>{html.escape(str(card.get('card_id') or 'N/A'))}</code>\\n"
+            f"🌟 Rarity - {r_display}\\n"
+            f"📚 Collection - {html.escape(str(col_name))}\\n"
+            f"💰 Kachi Value - {coin_value}\\n"
+            f"❄ Check /kc"
+        )
+    try:
+        if card.get('type') == 'photo':
+            await _safe_reply_photo(
+                msg, photo=card['file_id'], caption=safe_caption,
+                parse_mode="HTML", reply_markup=keyboard
+            )
+        elif card.get('type') == 'video':
+            await _safe_reply_video(
+                msg, video=card['file_id'], caption=safe_caption,
+                parse_mode="HTML", reply_markup=keyboard
+            )
+        else:
+            raise ValueError(f"Unsupported card media type: {card.get('type')!r}")
+        delivered = True
+    except Exception as media_error:
+        print(f"/pre media delivery failed for card {card.get('card_id')}: {type(media_error).__name__}: {media_error}")
+
+    if not delivered:
         try:
-            await _safe_reply_photo(msg, photo=card['file_id'], caption=caption_text, parse_mode="HTML", reply_markup=keyboard)
-        except Exception:
-            await _safe_reply_text(msg, caption_text, parse_mode="HTML", reply_markup=keyboard)
-    else:
-        try:
-            await _safe_reply_video(msg, video=card['file_id'], caption=caption_text, parse_mode="HTML", reply_markup=keyboard)
-        except Exception:
-            await _safe_reply_text(msg, caption_text, parse_mode="HTML", reply_markup=keyboard)
+            # Text messages allow more room than media captions.
+            await _safe_reply_text(
+                msg, caption_text[:3900], parse_mode="HTML", reply_markup=keyboard
+            )
+            delivered = True
+        except Exception as text_error:
+            print(f"/pre text delivery failed for card {card.get('card_id')}: {type(text_error).__name__}: {text_error}")
+            try:
+                await context.bot.send_message(
+                    chat_id=chat.id,
+                    text=(
+                        f"🎉 {html.escape(str(display_name))}, /pre အောင်မြင်ပါတယ်။ "
+                        f"ကတ် {html.escape(str(card.get('name') or 'Unknown'))} "
+                        f"({html.escape(str(card.get('card_id') or 'N/A'))}) ကို Harem ထဲထည့်ပြီးပါပြီ။"
+                    ),
+                    reply_to_message_id=msg.message_id,
+                    allow_sending_without_reply=True
+                )
+            except Exception as final_error:
+                print(f"/pre final confirmation failed: {type(final_error).__name__}: {final_error}")
 
 def build_start_screen_text(user):
     return f"""👋 Hello {get_mention(user.id, user.first_name)}!
@@ -2263,12 +2308,23 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     return await _safe_reply_text(msg, "❌ Wrong character name. Try again!")
 
                 claim_date = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=6, minutes=30)).date()
+                # Lock this user's daily counter before reserving the drop. This
+                # serializes catches across different groups and prevents a race
+                # where a drop is consumed even though the daily limit was reached.
+                await conn.execute(
+                    """INSERT INTO daily_spawn_claims (user_id, claim_date, count)
+                       VALUES ($1, $2, 0) ON CONFLICT (user_id, claim_date) DO NOTHING""",
+                    user.id, claim_date
+                )
                 current_daily_count = await conn.fetchval(
-                    "SELECT count FROM daily_spawn_claims WHERE user_id=$1 AND claim_date=$2",
+                    """SELECT count FROM daily_spawn_claims
+                       WHERE user_id=$1 AND claim_date=$2 FOR UPDATE""",
                     user.id, claim_date
                 ) or 0
-                if int(current_daily_count) >= 32:
-                    return await _safe_reply_text(msg, "⛔ You have reached today's 32 character catch limit. Please wait until tomorrow.")
+                if int(current_daily_count) >= 25:
+                    return await _safe_reply_text(
+                        msg, "⛔ You have reached today's 25 character catch limit. Please wait until tomorrow."
+                    )
 
                 # Atomically reserve the drop before awarding the card.
                 # This prevents duplicate claims across multiple bot workers.
@@ -2303,15 +2359,12 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             "⌛ ဒီကဒ်ရဲ့ Catch Time ပြည့်သွားပါပြီ။ နောက်ကဒ်ကို စောင့်ပေးပါ။"
                         )
 
-                daily_claim = await conn.fetchrow(
-                    """INSERT INTO daily_spawn_claims (user_id, claim_date, count) VALUES ($1, $2, 1)
-                       ON CONFLICT (user_id, claim_date)
-                       DO UPDATE SET count = daily_spawn_claims.count + 1
-                       WHERE daily_spawn_claims.count < 32 RETURNING count""",
+                # The row is already locked and the limit checked above.
+                await conn.execute(
+                    """UPDATE daily_spawn_claims SET count = count + 1
+                       WHERE user_id=$1 AND claim_date=$2""",
                     user.id, claim_date
                 )
-                if not daily_claim:
-                    return await _safe_reply_text(msg, "⛔ You have reached today's 32 character catch limit. Please wait until tomorrow.")
                 await conn.execute(
                     """INSERT INTO user_cards (user_id, card_id, amount) VALUES ($1, $2, 1)
                        ON CONFLICT (user_id, card_id)
@@ -2409,8 +2462,24 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 allow_sending_without_reply=True
             )
     except Exception as e:
-        print(f"Could not send claimed card: {e}")
-        await _safe_reply_text(msg, caption, parse_mode='HTML', reply_markup=keyboard)
+        print(f"Could not send claimed card media: {type(e).__name__}: {e}")
+        try:
+            await _safe_reply_text(msg, caption, parse_mode='HTML', reply_markup=keyboard)
+        except Exception as text_error:
+            print(f"Could not send claimed card caption: {type(text_error).__name__}: {text_error}")
+            try:
+                await context.bot.send_message(
+                    chat_id=chat.id,
+                    text=(
+                        f"🎉 {user.first_name}, ကတ်ကို အောင်မြင်စွာ ကောက်ယူပြီးပါပြီ။\\n"
+                        f"🎴 {card.get('name') or 'Unknown'} | ID: {card.get('card_id') or 'N/A'}\\n"
+                        f"💰 Kachi +50"
+                    ),
+                    reply_to_message_id=msg.message_id,
+                    allow_sending_without_reply=True
+                )
+            except Exception as final_error:
+                print(f"Final catch confirmation failed: {type(final_error).__name__}: {final_error}")
 
     # Post a separate Main Group announcement only for Supreme and Cataphract catches.
     if card.get('rarity') in ('Beyond', 'Kryora'):
