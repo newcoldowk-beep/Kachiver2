@@ -229,12 +229,26 @@ def _apply_custom_emoji_replacements(value):
     mapping = {old: eid for old, eid in mapping.items() if old and eid}
     if not mapping:
         return value
+    # Replace an already-rendered premium emoji by its ID, not its fallback glyph.
+    # Do this once before protecting HTML tags, so replacements do not cascade.
+    def replace_custom(match):
+        old_id = match.group(1)
+        replacement = mapping.get("id:" + old_id)
+        if not replacement:
+            return match.group(0)
+        fallback = html.unescape(re.sub(r"<[^>]*>", "", match.group(2))) or "⭐"
+        return _render_emoji_replacement(replacement, fallback)
+    # ID rules must never match ordinary numeric text in messages.
+    mapping = {old: eid for old, eid in mapping.items() if not old.startswith("id:")}
+    if not mapping:
+        return re.sub(r'<tg-emoji\s+emoji-id="(\d+)"[^>]*>(.*?)</tg-emoji>', replace_custom, value, flags=re.I | re.S)
     pattern = re.compile("|".join(re.escape(old) for old in sorted(mapping, key=len, reverse=True)))
     protected = re.compile(r'(<tg-emoji\b[^>]*>.*?</tg-emoji>|<[^>]*>|&(?:#[0-9]+|#x[0-9a-fA-F]+|[a-zA-Z]+);)', re.I | re.S)
     parts = protected.split(value)
     for i in range(0, len(parts), 2):
         parts[i] = pattern.sub(lambda m: _render_emoji_replacement(mapping[m.group(0)], m.group(0)), parts[i])
-    return "".join(parts)
+    result = "".join(parts)
+    return re.sub(r'<tg-emoji\s+emoji-id="(\d+)"[^>]*>(.*?)</tg-emoji>', replace_custom, result, flags=re.I | re.S)
 
 
 async def inline_emoji_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -394,6 +408,13 @@ async def rarity_emoji_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     replied = msg.reply_to_message if msg else None
     replacement = _emoji_replacement_from_message(replied)
     old_emoji = " ".join(context.args).strip()
+    # A premium emoji in the command identifies the old custom emoji by ID.
+    # Alternatively, use id:123456789 as the source.
+    source_id = _premium_emoji_id(msg)
+    if source_id:
+        old_emoji = "id:" + source_id
+    elif old_emoji.startswith("id:") and old_emoji[3:].isdigit():
+        pass
     if not replacement or not old_emoji:
         return await _safe_reply_text(msg, "Reply to a Premium or normal Emoji with /rarity OLD_EMOJI")
     async with db_pool.acquire() as conn:
@@ -412,6 +433,13 @@ async def change_emoji_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     replacement = _emoji_replacement_from_message(msg.reply_to_message if msg else None)
     old_emoji = " ".join(context.args).strip()
+    # A premium emoji in the command identifies the old custom emoji by ID.
+    # Alternatively, use id:123456789 as the source.
+    source_id = _premium_emoji_id(msg)
+    if source_id:
+        old_emoji = "id:" + source_id
+    elif old_emoji.startswith("id:") and old_emoji[3:].isdigit():
+        pass
     if not replacement or not old_emoji:
         return await _safe_reply_text(msg, "Reply to a Premium or normal Emoji with /change OLD_EMOJI")
     _PENDING_EMOJI_CHANGE[user.id] = {"old": old_emoji, "emoji_id": replacement}
@@ -1691,7 +1719,7 @@ async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🦧 Congratulations, {get_mention(user.id, display_name)} You Got A New Characters in Pre 💥\n\n"
         f"🗾 {html.escape(str(card.get('name') or 'Unknown'))}\n"
         f"🔭 {html.escape(str(card.get('card_id') or 'N/A'))}\n"
-        f"🧣 RARITY - {rarity_emoji}\n"
+        f"🧣 RARITY - {rarity_emoji} · {html.escape(get_rarity_name(r))}\n"
         f"🎬 {html.escape(str(col_name))}\n"
         f"🎒 Kachi Value - {html.escape(str(coin_value))}   🌍 Global Drops - {global_drop_count}"
     )
@@ -1713,7 +1741,7 @@ async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"🦧 Congratulations, {display_name} You Got A New Characters in Pre 💥\n"
                     f"🗾 {card.get('name') or 'Unknown'}\n"
                     f"🔭 {card.get('card_id') or 'N/A'}\n"
-                    f"🧣 RARITY - {rarity_emoji}\n"
+                    f"🧣 RARITY - {rarity_emoji} · {get_rarity_name(r)}\n"
                     f"🎬 {col_name}\n"
                     f"🎒 Kachi Value - {coin_value}   🌍 Global Drops - {global_drop_count}"
                 ),
@@ -2062,7 +2090,7 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None,
         ]]
         try:
             quiz_msg = await context.bot.send_message(
-                chat_id, "Spawn High Rarity 🍁\nPlease Choose Correct Button 💠",
+                chat_id, "Spawn High Rarity 🍁\nPlease Choose Correct Button",
                 reply_markup=InlineKeyboardMarkup(buttons),
                 reply_to_message_id=reply_to_message_id,
                 allow_sending_without_reply=True
@@ -2459,7 +2487,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🦃 Congratulations , {get_mention(user.id, user.first_name)} You got A new Character 🧔\n\n"
         f"{html.escape(str(card.get('name') or 'Unknown'))}\n"
         f"🔭 {html.escape(str(card.get('card_id') or 'N/A'))}\n"
-        f"RARITY - {rarity_emoji}\n"
+        f"RARITY - {rarity_emoji} · {html.escape(get_rarity_name(card.get('rarity', 'Ten')))}\n"
         f"🎬 {html.escape(collection_label)}\n\n"
         f"💰 Kachi +50"
     )
@@ -2480,7 +2508,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"🦃 Congratulations, {user.first_name} You got A new Character 🧔\n"
                     f"{card.get('name') or 'Unknown'}\n"
                     f"🔭 {card.get('card_id') or 'N/A'}\n"
-                    f"RARITY - {rarity_emoji}\n"
+                    f"RARITY - {rarity_emoji} · {get_rarity_name(card.get('rarity', 'Ten'))}\n"
                     f"🎬 {collection_label}\n"
                     f"💰 Kachi +50"
                 ),
@@ -6189,7 +6217,7 @@ async def card_detail_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 🌍 GLOBAL DROP - {global_drop_count}
 
-⚡ TOP 10 OWNERS OF THIS CHARACTER !
+TOP 10 OWNERS OF THIS CHARACTER !
 {owners_str}
 
 ❀ User Sell Price - {coin_value} Kachi{lock_str}"""
