@@ -1617,8 +1617,7 @@ async def gift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # /pre Command Implementation (Monster excluded; Crossverse and Supreme remain eligible)
 @restricted_command
 async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_force_join(update, context):
-        return
+    # Membership is checked once by spam_command_gate before registered commands.
     user = update.effective_user
     chat = update.effective_chat
     msg = update.message
@@ -1735,6 +1734,9 @@ async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as send_error:
         print(f"/pre text delivery failed for card {card.get('card_id')}: {type(send_error).__name__}: {send_error}")
         try:
+            # A short retry handles transient Telegram/network failures without
+            # requiring the user to issue /pre again (which would consume a use).
+            await asyncio.sleep(0.8)
             await context.bot.send_message(
                 chat_id=chat.id,
                 text=(
@@ -1908,8 +1910,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @restricted_command
 async def myre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_force_join(update, context):
-        return
+    # Membership is checked once by spam_command_gate.
     user = update.effective_user
     chat = update.effective_chat
     msg_id = update.message.message_id
@@ -2119,7 +2120,8 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None,
                         )
                     except Exception as expire_error:
                         print(f"Could not expire high-rarity quiz {message_id}: {expire_error}")
-                    high_quiz_locks.pop(message_id, None)
+                    # Keep the lock object: removing it while held can let a second
+                    # callback create a different lock and enter concurrently.
 
             asyncio.create_task(expire_high_rarity_quiz(quiz_msg.message_id, quiz_data))
             return quiz_msg
@@ -2246,8 +2248,7 @@ def matches_character_answer(card_name: str, requested: str) -> bool:
 @restricted_command
 async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg, user, chat = update.effective_message, update.effective_user, update.effective_chat
-    if not await check_force_join(update, context):
-        return
+    # Membership is checked once by spam_command_gate.
     if not context.args:
         return await _safe_reply_text(msg, "Use: /mm character name")
     requested = normalize_character_answer(" ".join(context.args))
@@ -2440,21 +2441,6 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         print(f"Error awarding spawned card: {e}")
         return await _safe_reply_text(msg, "❌ Could not award this card. Please try again.")
 
-    animation_msg = None
-    try:
-        animation_msg = await context.bot.send_message(chat.id, '🪄')
-        await asyncio.sleep(1.5)
-        await context.bot.edit_message_text(chat_id=chat.id, message_id=animation_msg.message_id, text='⭐')
-        await asyncio.sleep(1.5)
-    except Exception as e:
-        print(f"Could not run winner animation: {e}")
-    finally:
-        if animation_msg:
-            try:
-                await context.bot.delete_message(chat.id, animation_msg.message_id)
-            except Exception:
-                pass
-
     card = {
         'card_id': drop['card_id'], 'name': drop['card_name'], 'type': drop['card_type'],
         'file_id': drop['file_id'], 'rarity': drop['rarity'], 'collection': drop['collection']
@@ -2517,6 +2503,21 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         except Exception as final_error:
             print(f"Final catch confirmation failed: {type(final_error).__name__}: {final_error}")
+
+    animation_msg = None
+    try:
+        animation_msg = await context.bot.send_message(chat.id, '🪄')
+        await asyncio.sleep(1.5)
+        await context.bot.edit_message_text(chat_id=chat.id, message_id=animation_msg.message_id, text='⭐')
+        await asyncio.sleep(1.5)
+    except Exception as e:
+        print(f"Could not run winner animation: {e}")
+    finally:
+        if animation_msg:
+            try:
+                await context.bot.delete_message(chat.id, animation_msg.message_id)
+            except Exception:
+                pass
 
     # Post a separate Main Group announcement only for Supreme and Cataphract catches.
     if card.get('rarity') in ('Beyond', 'Kryora'):
@@ -3372,8 +3373,7 @@ async def check_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @restricted_command
 async def ktop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_force_join(update, context):
-        return
+    # Membership is checked once by spam_command_gate.
     msg_id = update.message.message_id
     async with db_pool.acquire() as conn:
         top_users = await conn.fetch("""
@@ -3406,8 +3406,7 @@ async def ktop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @restricted_command
 async def kgtop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_force_join(update, context):
-        return
+    # Membership is checked once by spam_command_gate.
     chat = update.effective_chat
     msg_id = update.message.message_id
     if chat.type not in ["group", "supergroup"]:
@@ -3446,8 +3445,7 @@ async def kgtop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @restricted_command
 async def kg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_force_join(update, context):
-        return
+    # Membership is checked once by spam_command_gate.
     msg_id = update.message.message_id
     now = int(time.time())
     cooldown = 86400
@@ -3656,8 +3654,7 @@ async def dailytop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     if msg is None:
         return
-    if not await check_force_join(update, context):
-        return
+    # Membership is checked once by spam_command_gate.
     if db_pool is None:
         return await _safe_reply_text(msg, "❌ Database ချိတ်ဆက်မှု မရသေးပါ။")
     today = myanmar_today()
@@ -4708,8 +4705,7 @@ async def edit_card_rarity_cmd(update: Update, context: ContextTypes.DEFAULT_TYP
 
 @restricted_command
 async def kfav_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_force_join(update, context):
-        return
+    # Membership is checked once by spam_command_gate.
     user, msg = update.effective_user, update.effective_message
     if not context.args:
         return await _safe_reply_text(msg, "❌ Usage: /kfav [Card ID]")
@@ -4787,8 +4783,7 @@ async def send_favorite_word_card(message, context, user_id, trigger_word):
 
 @restricted_command
 async def khmode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_force_join(update, context):
-        return
+    # Membership is checked once by spam_command_gate.
     user = update.effective_user
     chat = update.effective_chat
     msg_id = update.message.message_id
@@ -4824,8 +4819,7 @@ async def khmode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @restricted_command
 async def resethmode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_force_join(update, context):
-        return
+    # Membership is checked once by spam_command_gate.
     user = update.effective_user
     chat = update.effective_chat
     msg_id = update.message.message_id
@@ -4838,8 +4832,7 @@ async def resethmode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @restricted_command
 async def kgift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_force_join(update, context):
-        return
+    # Membership is checked once by spam_command_gate.
     sender = update.effective_user
     chat = update.effective_chat
     reply_msg = update.message.reply_to_message
@@ -5153,8 +5146,7 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
 
 @restricted_command
 async def check_kc_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_force_join(update, context):
-        return
+    # Membership is checked once by spam_command_gate.
     user = update.effective_user
     chat = update.effective_chat
     await register_user_group(user, chat, context)
@@ -5162,8 +5154,7 @@ async def check_kc_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @restricted_command
 async def kachi_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_force_join(update, context):
-        return
+    # Membership is checked once by spam_command_gate.
     user = update.effective_user
     chat = update.effective_chat
     msg_id = update.message.message_id
@@ -5188,8 +5179,7 @@ async def kachi_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @restricted_command
 async def kslot_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_force_join(update, context):
-        return
+    # Membership is checked once by spam_command_gate.
     user = update.effective_user
     chat = update.effective_chat
     msg = update.message
@@ -5427,8 +5417,7 @@ async def knft_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @restricted_command
 async def ksell_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_force_join(update, context):
-        return
+    # Membership is checked once by spam_command_gate.
     user = update.effective_user
     msg = update.effective_message
     await register_user_group(user, update.effective_chat, context)
@@ -5485,8 +5474,7 @@ async def ksell_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @restricted_command
 async def ksearch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_force_join(update, context):
-        return
+    # Membership is checked once by spam_command_gate.
     user = update.effective_user
     chat = update.effective_chat
     msg_id = update.message.message_id
@@ -6142,8 +6130,7 @@ async def collection_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @restricted_command
 async def card_detail_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_force_join(update, context):
-        return
+    # Membership is checked once by spam_command_gate.
     user = update.effective_user
     chat = update.effective_chat
     msg_id = update.message.message_id
@@ -7463,14 +7450,27 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if page+1<pages: nav.append(InlineKeyboardButton("Next ▶️",callback_data=f"tdcpage_{date.isoformat()}_{page+1}"))
         return await query.edit_message_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup([nav]) if nav else None)
     if query and query.data and query.data.startswith("highquiz_"):
+        # Telegram requires callback queries to be acknowledged promptly. Sending the
+        # card may involve media + database operations, so acknowledge before doing work.
+        try:
+            await query.answer()
+        except Exception as ack_error:
+            print(f"High rarity callback acknowledgement failed: {type(ack_error).__name__}: {ack_error}")
         quiz_id = query.message.message_id if query.message else None
         if quiz_id is None:
-            return await query.answer("ဒီမေးခွန်း မရှိတော့ပါ။", show_alert=True)
+            return
         lock = high_quiz_locks.setdefault(quiz_id, asyncio.Lock())
         async with lock:
             quiz = active_high_rarity_quizzes.get(quiz_id)
             if not quiz or quiz.get("used"):
-                return await query.answer("ဒီရွေးချယ်မှုကို အသုံးပြုပြီးပါပြီ။ နောက်ကတ်ကို စောင့်ပါ။", show_alert=True)
+                try:
+                    await query.edit_message_text(
+                        "ဒီရွေးချယ်မှုကို အသုံးပြုပြီးပါပြီ။ နောက်ကတ်ကို စောင့်ပါ။",
+                        reply_markup=None
+                    )
+                except Exception:
+                    pass
+                return
             if time.time() >= quiz.get("expires_at", quiz.get("created_at", 0) + 50):
                 quiz["used"] = True
                 active_high_rarity_quizzes.pop(quiz_id, None)
@@ -7481,39 +7481,45 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     )
                 except Exception:
                     pass
-                high_quiz_locks.pop(quiz_id, None)
-                return await query.answer("ဒီမေးခွန်း သက်တမ်းကုန်သွားပါပြီ။ နောက်ကတ်ကို စောင့်ပါ။", show_alert=True)
-            selected = int(query.data.rsplit("_", 1)[1])
+                return
+            try:
+                selected = int(query.data.rsplit("_", 1)[1])
+            except (ValueError, IndexError):
+                return
+            if selected not in (1, 2, 3, 4):
+                return
             if selected != quiz["correct"]:
                 quiz["used"] = True
                 active_high_rarity_quizzes.pop(quiz_id, None)
                 mention = get_mention(query.from_user.id, query.from_user.first_name)
                 try:
                     await query.edit_message_text(
-                        f"❌ {mention} သည် အမှားကို နှိပ်လိုက်ပါပြီ။\nနောက်ကတ်ကျမှ ထပ်ကောက်ပါ။",
+                        f"❌ {mention} သည် အမှားကို နှိပ်လိုက်ပါပြီ။\\nနောက်ကတ်ကျမှ ထပ်ကောက်ပါ။",
                         parse_mode="HTML", reply_markup=None
                     )
                 except Exception:
                     pass
-                high_quiz_locks.pop(quiz_id, None)
-                return await query.answer("Wrong button!", show_alert=True)
-            # Mark used only after the actual card post succeeds, so transient Telegram
-            # send failures do not silently consume the high-rarity reward.
+                return
+            # Do not consume the quiz until the card is successfully posted.
             try:
-                posted = await send_character_spawn(context, quiz["chat_id"], quiz["card"], quiz_passed=True)
+                posted = await send_character_spawn(
+                    context, quiz["chat_id"], quiz["card"], quiz_passed=True
+                )
                 if posted is None:
-                    return await query.answer("ကဒ်ပို့မရသေးပါ။ ထပ်နှိပ်ကြည့်ပါ။", show_alert=True)
+                    return
             except Exception as post_error:
                 print(f"High rarity card post failed: {type(post_error).__name__}: {post_error}")
-                return await query.answer("ကဒ်ပို့ရာမှာ ခဏတာအမှားဖြစ်ပါတယ်။ ထပ်နှိပ်ကြည့်ပါ။", show_alert=True)
+                return
             quiz["used"] = True
             active_high_rarity_quizzes.pop(quiz_id, None)
             try:
-                await query.edit_message_text("✅ မှန်ကန်ပါတယ်။ High Rarity ကတ် ပေါ်လာပါပြီ။", reply_markup=None)
-            except Exception:
-                pass
-            high_quiz_locks.pop(quiz_id, None)
-            return await query.answer("Correct! High Rarity card unlocked.")
+                await query.edit_message_text(
+                    "✅ မှန်ကန်ပါတယ်။ High Rarity ကတ် ပေါ်လာပါပြီ။",
+                    reply_markup=None
+                )
+            except Exception as edit_error:
+                print(f"High rarity success message edit failed: {type(edit_error).__name__}: {edit_error}")
+            return
     if query and query.data and query.data.startswith("kdic_"):
         data = query.data
         user = query.from_user
