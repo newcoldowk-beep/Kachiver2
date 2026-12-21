@@ -640,6 +640,7 @@ class UserSerialUpdateProcessor(BaseUpdateProcessor):
 
 # Database Connection Pool: start small and allow measured concurrency.
 db_pool = None
+auction_recovery_task = None
 
 
 def _myanmar_today():
@@ -6209,21 +6210,25 @@ TOP 10 OWNERS OF THIS CHARACTER !
         try:
             await context.bot.send_video(chat_id=chat.id, video=card['file_id'], caption=caption_text, parse_mode="HTML",
                                          reply_to_message_id=msg_id, allow_sending_without_reply=True)
-        except Exception:
+        except Exception as video_error:
+            print(f"/card send_video failed for {target_card_id}: {type(video_error).__name__}: {video_error}")
             try:
                 await context.bot.send_animation(chat_id=chat.id, animation=card['file_id'], caption=caption_text, parse_mode="HTML",
                                                  reply_to_message_id=msg_id, allow_sending_without_reply=True)
-            except Exception:
+            except Exception as animation_error:
+                print(f"/card send_animation failed for {target_card_id}: {type(animation_error).__name__}: {animation_error}")
                 await _safe_reply_text(update.effective_message, caption_text, parse_mode="HTML")
     else:
         try:
             await context.bot.send_photo(chat_id=chat.id, photo=card['file_id'], caption=caption_text, parse_mode="HTML",
                                          reply_to_message_id=msg_id, allow_sending_without_reply=True)
-        except Exception:
+        except Exception as photo_error:
+            print(f"/card send_photo failed for {target_card_id}: {type(photo_error).__name__}: {photo_error}")
             try:
                 await context.bot.send_document(chat_id=chat.id, document=card['file_id'], caption=caption_text, parse_mode="HTML",
                                                 reply_to_message_id=msg_id, allow_sending_without_reply=True)
-            except Exception:
+            except Exception as document_error:
+                print(f"/card send_document failed for {target_card_id}: {type(document_error).__name__}: {document_error}")
                 await _safe_reply_text(update.effective_message, caption_text, parse_mode="HTML")
 
 @restricted_command
@@ -8443,9 +8448,30 @@ async def group_added_log_handler(update: Update, context: ContextTypes.DEFAULT_
 
 async def post_init(app: Application):
     # Initialize the database. Card ownership has no per-card 3x limit.
+    global auction_recovery_task
     await init_db()
     await _load_emoji_replacement_settings()
-    app.create_task(auction_recovery_worker(app.bot))
+
+    # post_init runs before Application.start(), so use the running event loop
+    # directly instead of Application.create_task() (which warns at this stage).
+    auction_recovery_task = asyncio.create_task(
+        auction_recovery_worker(app.bot),
+        name="kachi-auction-recovery",
+    )
+    auction_recovery_task.add_done_callback(_log_background_task_result)
+
+
+async def post_shutdown(app: Application):
+    # Stop the recovery worker cleanly when Railway shuts the process down.
+    global auction_recovery_task
+    task = auction_recovery_task
+    auction_recovery_task = None
+    if task is not None and not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 
 async def application_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -8724,6 +8750,7 @@ def main():
         Application.builder()
         .token(TOKEN)
         .post_init(post_init)
+        .post_shutdown(post_shutdown)
         .concurrent_updates(update_processor)
         .build()
     )
