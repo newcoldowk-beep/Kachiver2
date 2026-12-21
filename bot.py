@@ -161,7 +161,7 @@ async def _mono_bot_send_message(self, *args, **kwargs):
     elif isinstance(kwargs.get("text"), str):
         kwargs["text"] = _prepare_outgoing_text(kwargs["text"], kwargs)
     return await _call_with_plain_text_fallback(
-        _original_bot_send_message, tuple(args), kwargs, 1, "text", 2
+        _original_bot_send_message, (self, *args), kwargs, 2, "text", 3
     )
 Bot.send_message = _mono_bot_send_message
 
@@ -177,7 +177,7 @@ def _patch_caption_method(method_name):
         elif isinstance(kwargs.get("caption"), str):
             kwargs["caption"] = _prepare_outgoing_text(kwargs["caption"], kwargs)
         return await _call_with_plain_text_fallback(
-            original, tuple(args), kwargs, 2, "caption", 3
+            original, (self, *args), kwargs, 3, "caption", 4
         )
     setattr(Bot, method_name, wrapped)
 
@@ -196,7 +196,7 @@ async def _mono_bot_edit_message_text(self, *args, **kwargs):
     elif isinstance(kwargs.get("text"), str):
         kwargs["text"] = _prepare_outgoing_text(kwargs["text"], kwargs)
     return await _call_with_plain_text_fallback(
-        _original_bot_edit_message_text, tuple(args), kwargs, 0, "text", 4
+        _original_bot_edit_message_text, (self, *args), kwargs, 1, "text", 5
     )
 Bot.edit_message_text = _mono_bot_edit_message_text
 
