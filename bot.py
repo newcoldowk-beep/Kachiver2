@@ -16,7 +16,7 @@ import asyncpg
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, InputMediaPhoto, InputMediaVideo, InlineQueryResultCachedPhoto, InlineQueryResultCachedVideo, ChatPermissions, CopyTextButton, Bot, Message, CallbackQuery
 from telegram import MessageEntity
 from html.parser import HTMLParser
-from telegram.error import TelegramError, NetworkError, TimedOut
+from telegram.error import TelegramError, NetworkError, TimedOut, BadRequest
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -85,30 +85,100 @@ def _mono_visible_text(value):
 # Custom emoji replacements produce <tg-emoji> HTML; Telegram must parse that
 # markup or users will see the raw tags in the chat.
 def _prepare_outgoing_text(value, kwargs):
+    parse_mode = kwargs.get("parse_mode")
+    # Telegram custom-emoji markup is HTML-only. Leave normal fallback emoji
+    # untouched in Markdown/MarkdownV2 messages rather than mixing parse modes.
+    if parse_mode and str(parse_mode).upper() not in ("HTML",):
+        return _mono_visible_text(value)
     replaced = _apply_custom_emoji_replacements(value)
     if isinstance(replaced, str) and replaced != value and "<tg-emoji" in replaced:
-        if not kwargs.get("parse_mode"):
+        if not parse_mode:
             kwargs["parse_mode"] = "HTML"
     return _mono_visible_text(replaced)
 
+
+def _strip_telegram_html(value):
+    """Turn Telegram HTML into readable plain text for a BadRequest fallback."""
+    if not isinstance(value, str):
+        return value
+    # Keep the text inside custom-emoji tags as the visible fallback glyph.
+    value = re.sub(r"</?(?:tg-emoji|b|strong|i|em|u|ins|s|strike|del|code|pre|a|blockquote|tg-spoiler)\b[^>]*>", "", value, flags=re.I)
+    value = re.sub(r"<[^>]*>", "", value)
+    return html.unescape(value)
+
+
+def _is_entity_parse_error(error):
+    message = str(error).casefold()
+    return isinstance(error, BadRequest) and (
+        "can't parse entities" in message
+        or "can't find end of the entity" in message
+        or "entity_text_invalid" in message
+        or "unsupported start tag" in message
+    )
+
+
+async def _call_with_plain_text_fallback(original, args, kwargs, text_index, text_key,
+                                         parse_mode_index=None):
+    """Retry only malformed-HTML BadRequests once with plain text."""
+    call_kwargs = dict(kwargs)
+    if parse_mode_index is not None and len(args) > parse_mode_index:
+        call_kwargs.pop("parse_mode", None)
+    try:
+        return await original(*args, **call_kwargs)
+    except BadRequest as error:
+        if not _is_entity_parse_error(error):
+            raise
+
+        retry_args = list(args)
+        retry_kwargs = dict(call_kwargs)
+        if len(retry_args) > text_index and isinstance(retry_args[text_index], str):
+            retry_args[text_index] = _strip_telegram_html(retry_args[text_index])
+        elif isinstance(retry_kwargs.get(text_key), str):
+            retry_kwargs[text_key] = _strip_telegram_html(retry_kwargs[text_key])
+        else:
+            raise
+
+        if parse_mode_index is not None and len(retry_args) > parse_mode_index:
+            retry_args[parse_mode_index] = None
+            retry_kwargs.pop("parse_mode", None)
+        else:
+            retry_kwargs["parse_mode"] = None
+
+        print(
+            f"Telegram rejected HTML in {getattr(original, '__name__', 'outgoing message')}; "
+            "retrying once as plain text."
+        )
+        return await original(*retry_args, **retry_kwargs)
+
+
 _original_bot_send_message = Bot.send_message
 async def _mono_bot_send_message(self, *args, **kwargs):
-    if len(args) >= 2:
-        args = (args[0], _prepare_outgoing_text(args[1], kwargs), *args[2:])
-    elif "text" in kwargs:
+    args = list(args)
+    if len(args) > 2 and args[2] is not None:
+        kwargs.setdefault("parse_mode", args[2])
+    if len(args) >= 2 and isinstance(args[1], str):
+        args[1] = _prepare_outgoing_text(args[1], kwargs)
+    elif isinstance(kwargs.get("text"), str):
         kwargs["text"] = _prepare_outgoing_text(kwargs["text"], kwargs)
-    return await _original_bot_send_message(self, *args, **kwargs)
+    return await _call_with_plain_text_fallback(
+        _original_bot_send_message, tuple(args), kwargs, 1, "text", 2
+    )
 Bot.send_message = _mono_bot_send_message
 
 # Captions are also used by card/media commands, so apply the same saved emoji rules.
 def _patch_caption_method(method_name):
     original = getattr(Bot, method_name)
     async def wrapped(self, *args, **kwargs):
-        if "caption" in kwargs and isinstance(kwargs["caption"], str):
+        args = list(args)
+        if len(args) > 3 and args[3] is not None:
+            kwargs.setdefault("parse_mode", args[3])
+        if len(args) >= 3 and isinstance(args[2], str):
+            args[2] = _prepare_outgoing_text(args[2], kwargs)
+        elif isinstance(kwargs.get("caption"), str):
             kwargs["caption"] = _prepare_outgoing_text(kwargs["caption"], kwargs)
-        elif len(args) >= 3 and isinstance(args[2], str):
-            args = (*args[:2], _prepare_outgoing_text(args[2], kwargs), *args[3:])
-        return await original(self, *args, **kwargs)
+        return await _call_with_plain_text_fallback(
+            original, tuple(args), kwargs, 2, "caption", 3
+        )
     setattr(Bot, method_name, wrapped)
 
 for _caption_method in ("send_photo", "send_video", "send_animation", "send_document", "send_audio", "send_voice", "edit_message_caption"):
@@ -117,30 +187,21 @@ for _caption_method in ("send_photo", "send_video", "send_animation", "send_docu
 
 _original_bot_edit_message_text = Bot.edit_message_text
 async def _mono_bot_edit_message_text(self, *args, **kwargs):
-    if len(args) >= 2:
-        args = (args[0], _prepare_outgoing_text(args[1], kwargs), *args[2:])
-    elif "text" in kwargs:
+    # PTB Bot.edit_message_text signature starts with text, unlike send_message.
+    args = list(args)
+    if len(args) > 4 and args[4] is not None:
+        kwargs.setdefault("parse_mode", args[4])
+    if args and isinstance(args[0], str):
+        args[0] = _prepare_outgoing_text(args[0], kwargs)
+    elif isinstance(kwargs.get("text"), str):
         kwargs["text"] = _prepare_outgoing_text(kwargs["text"], kwargs)
-    return await _original_bot_edit_message_text(self, *args, **kwargs)
+    return await _call_with_plain_text_fallback(
+        _original_bot_edit_message_text, tuple(args), kwargs, 0, "text", 4
+    )
 Bot.edit_message_text = _mono_bot_edit_message_text
 
-_original_message_reply_text = Message.reply_text
-async def _mono_message_reply_text(self, *args, **kwargs):
-    if args:
-        args = (_prepare_outgoing_text(args[0], kwargs), *args[1:])
-    elif "text" in kwargs:
-        kwargs["text"] = _prepare_outgoing_text(kwargs["text"], kwargs)
-    return await _original_message_reply_text(self, *args, **kwargs)
-Message.reply_text = _mono_message_reply_text
-
-_original_callback_edit_message_text = CallbackQuery.edit_message_text
-async def _mono_callback_edit_message_text(self, *args, **kwargs):
-    if args:
-        args = (_prepare_outgoing_text(args[0], kwargs), *args[1:])
-    elif "text" in kwargs:
-        kwargs["text"] = _prepare_outgoing_text(kwargs["text"], kwargs)
-    return await _original_callback_edit_message_text(self, *args, **kwargs)
-CallbackQuery.edit_message_text = _mono_callback_edit_message_text
+# Message.reply_text and CallbackQuery.edit_message_text delegate to Bot methods.
+# Do not wrap them separately: doing so applies custom-emoji/text preparation twice.
 
 _original_inline_button_init = InlineKeyboardButton.__init__
 def _mono_inline_button_init(self, *args, **kwargs):
@@ -175,25 +236,7 @@ def _mono_inline_button_init(self, *args, **kwargs):
 InlineKeyboardButton.__init__ = _mono_inline_button_init
 
 
-# Message.reply_* methods need their own caption wrapper. Bot media methods
-# are already wrapped above, so do not wrap them a second time.
-def _wrap_caption_method(cls, method_name):
-    original = getattr(cls, method_name, None)
-    if original is None:
-        return
-    async def wrapped(self, *args, **kwargs):
-        if "caption" in kwargs and kwargs["caption"] is not None:
-            kwargs["caption"] = _prepare_outgoing_text(kwargs["caption"], kwargs)
-        elif len(args) >= 2 and isinstance(args[1], str):
-            args = (args[0], _prepare_outgoing_text(args[1], kwargs), *args[2:])
-        return await original(self, *args, **kwargs)
-    setattr(cls, method_name, wrapped)
-
-for _method_name in ("reply_photo", "reply_video", "reply_animation", "reply_document",
-                     "reply_audio", "reply_voice"):
-    _wrap_caption_method(Message, _method_name)
-
-# Reply to the triggering command when it still exists; if the user deleted it,
+# Message.reply_* shortcuts delegate to Bot.send_*; Bot wrappers above prepare captions once.\n\n# Reply to the triggering command when it still exists; if the user deleted it,
 # Telegram sends the bot response as a normal standalone message instead.
 async def _safe_reply_text(message, *args, **kwargs):
     kwargs["allow_sending_without_reply"] = True
@@ -470,7 +513,10 @@ async def emoji_change_target_handler(update: Update, context: ContextTypes.DEFA
 
 # Environment Variables
 TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "7940553702"))
+try:
+    ADMIN_ID = int(os.getenv("ADMIN_ID", "7940553702"))
+except (TypeError, ValueError) as admin_id_error:
+    raise RuntimeError("ADMIN_ID must be a valid Telegram numeric user ID.") from admin_id_error
 
 # Premium custom-emoji replacement state. Loaded from PostgreSQL during startup.
 _EMOJI_COMMAND = contextvars.ContextVar("emoji_replacement_command", default=None)
@@ -514,13 +560,13 @@ MAIN_GROUP_LINK = "https://t.me/Kachi_sGroup"
 # Global Memory Stores (Non-blocking per user/action)
 group_threshold = {}
 pending_gifts = {}
-active_card_drops = {}
-active_high_rarity_quizzes = {}  # quiz message_id -> card + random correct choice
-high_quiz_locks = {}
+active_card_drops = {}  # keyed by (chat_id, message_id)
+active_high_rarity_quizzes = {}  # keyed by (chat_id, message_id)
+high_quiz_locks = {}  # keyed by (chat_id, message_id)
 active_boom_games = {}  # user_id -> active Boom session
 boom_cooldowns = {}  # user_id -> timestamp when the 60-second cooldown ends
 pending_catch_targets = {}  # (chat_id, user_id) -> spawned card message ID after .k reveal
-card_drop_locks = {}
+card_drop_locks = {}  # keyed by (chat_id, message_id)
 card_claim_locks = {}  # Serialize /mm claims per chat, including DB fallback.
 tg_game_task = None
 tg_stop_requested = False
@@ -554,6 +600,7 @@ spam_ignores = {}
 seen_registered_users = set()
 seen_registered_groups = set()
 daily_active_seen = set()
+daily_active_pending = set()
 daily_active_lock = asyncio.Lock()
 
 def _log_background_task_result(task):
@@ -564,6 +611,13 @@ def _log_background_task_result(task):
         pass
     except Exception as exc:
         print(f"Background task failed: {type(exc).__name__}: {exc}")
+
+
+def _create_logged_task(coro, *, name=None):
+    """Create a detached task and make sure any exception reaches Railway logs."""
+    task = asyncio.create_task(coro, name=name)
+    task.add_done_callback(_log_background_task_result)
+    return task
 
 
 # Process updates from different users concurrently, while keeping each user's
@@ -593,8 +647,13 @@ class UserSerialUpdateProcessor(BaseUpdateProcessor):
         # Track daily activity in the background. Database activity tracking
         # must never hold up a user's command or callback while the DB pool is busy.
         if user is not None and not user.is_bot and db_pool:
-            task = asyncio.create_task(record_daily_active_user(user.id))
-            task.add_done_callback(_log_background_task_result)
+            activity_key = (_myanmar_today(), int(user.id))
+            if activity_key not in daily_active_seen and activity_key not in daily_active_pending:
+                daily_active_pending.add(activity_key)
+                task = _create_logged_task(record_daily_active_user(user.id))
+                task.add_done_callback(
+                    lambda completed, key=activity_key: daily_active_pending.discard(key)
+                )
 
         if user is not None:
             owner_key = ("user", user.id)
@@ -887,38 +946,35 @@ async def _init_db_once():
             CREATE INDEX IF NOT EXISTS idx_group_members_chat_user ON group_members(chat_id, user_id);
         """)
 
-        try:
-            await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT;")
-            await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS selected_card_id TEXT;")
-            await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_card_admin BOOLEAN DEFAULT FALSE;")
-            await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS started_in_pm BOOLEAN DEFAULT FALSE;")
-            await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS banned BOOLEAN DEFAULT FALSE;")
-            await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS ban_reason TEXT;")
-            await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS muted_until BIGINT DEFAULT 0;")
-            await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS mute_reason TEXT;")
-            await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_kdaily BIGINT DEFAULT 0;")
-            await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS pre_count INT DEFAULT 0;")
-            await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_pre_reset BIGINT DEFAULT 0;")
-            await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS kbox_count INT DEFAULT 0;")
-            await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_kbox_reset BIGINT DEFAULT 0;")
-            await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS kc_rarity_mode TEXT DEFAULT NULL;")
-            await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by BIGINT;")
-            await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_count INT DEFAULT 0;")
-            await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_kg_win BIGINT DEFAULT 0;")
-            await conn.execute("ALTER TABLE groups ADD COLUMN IF NOT EXISTS added_by_id BIGINT;")
-            await conn.execute("ALTER TABLE groups ADD COLUMN IF NOT EXISTS added_by_name TEXT;")
-            await conn.execute("ALTER TABLE groups ADD COLUMN IF NOT EXISTS threshold INT DEFAULT 70;")
-            await conn.execute("ALTER TABLE groups ADD COLUMN IF NOT EXISTS msg_count INT DEFAULT 0;")
-            await conn.execute("ALTER TABLE groups ADD COLUMN IF NOT EXISTS admin_warned BOOLEAN DEFAULT FALSE;")
-            await conn.execute("ALTER TABLE user_cards ADD COLUMN IF NOT EXISTS amount INT DEFAULT 1;")
-            await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS rarity TEXT;")
-            await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS collection TEXT;")
-            await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS is_locked BOOLEAN DEFAULT FALSE;")
-            await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS drop_catches INT NOT NULL DEFAULT 0;")
-            await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS file_unique_id TEXT;")
-            await conn.execute("ALTER TABLE active_card_drops ADD COLUMN IF NOT EXISTS file_unique_id TEXT;")
-        except Exception:
-            pass
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT;")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS selected_card_id TEXT;")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_card_admin BOOLEAN DEFAULT FALSE;")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS started_in_pm BOOLEAN DEFAULT FALSE;")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS banned BOOLEAN DEFAULT FALSE;")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS ban_reason TEXT;")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS muted_until BIGINT DEFAULT 0;")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS mute_reason TEXT;")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_kdaily BIGINT DEFAULT 0;")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS pre_count INT DEFAULT 0;")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_pre_reset BIGINT DEFAULT 0;")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS kbox_count INT DEFAULT 0;")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_kbox_reset BIGINT DEFAULT 0;")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS kc_rarity_mode TEXT DEFAULT NULL;")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by BIGINT;")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_count INT DEFAULT 0;")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS daily_kg_win BIGINT DEFAULT 0;")
+        await conn.execute("ALTER TABLE groups ADD COLUMN IF NOT EXISTS added_by_id BIGINT;")
+        await conn.execute("ALTER TABLE groups ADD COLUMN IF NOT EXISTS added_by_name TEXT;")
+        await conn.execute("ALTER TABLE groups ADD COLUMN IF NOT EXISTS threshold INT DEFAULT 70;")
+        await conn.execute("ALTER TABLE groups ADD COLUMN IF NOT EXISTS msg_count INT DEFAULT 0;")
+        await conn.execute("ALTER TABLE groups ADD COLUMN IF NOT EXISTS admin_warned BOOLEAN DEFAULT FALSE;")
+        await conn.execute("ALTER TABLE user_cards ADD COLUMN IF NOT EXISTS amount INT DEFAULT 1;")
+        await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS rarity TEXT;")
+        await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS collection TEXT;")
+        await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS is_locked BOOLEAN DEFAULT FALSE;")
+        await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS drop_catches INT NOT NULL DEFAULT 0;")
+        await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS file_unique_id TEXT;")
+        await conn.execute("ALTER TABLE active_card_drops ADD COLUMN IF NOT EXISTS file_unique_id TEXT;")
 
         db_groups = await conn.fetch("SELECT chat_id, threshold FROM groups")
         for g in db_groups:
@@ -1303,7 +1359,7 @@ def restricted_command(func):
                     if user_row:
                         now = int(time.time())
                         if user_row['banned']:
-                            reason = user_row['ban_reason'] or 'No reason provided'
+                            reason = html.escape(str(user_row['ban_reason'] or 'No reason provided'))
                             if msg:
                                 try:
                                     await _safe_reply_text(msg, 
@@ -1318,7 +1374,7 @@ def restricted_command(func):
                             mins = remaining // 60
                             secs = remaining % 60
                             time_str = f"{mins}m {secs}s" if mins > 0 else f"{secs}s"
-                            reason = user_row['mute_reason'] or 'No reason provided'
+                            reason = html.escape(str(user_row['mute_reason'] or 'No reason provided'))
                             if msg:
                                 try:
                                     await _safe_reply_text(msg, 
@@ -1343,9 +1399,9 @@ async def register_user_group(user, chat, context: ContextTypes.DEFAULT_TYPE = N
         user_cached = user_id in seen_registered_users if user_id else True
         group_cached = chat_id in seen_registered_groups if chat_id else True
 
-        # Keep the latest Telegram username for the admin /kclist view,
-        # including users already present in the in-memory registration cache.
-        if user_id:
+        # Register each user once per process. Rewriting the same users row on
+        # every group message creates avoidable PostgreSQL load and pool waits.
+        if user_id and not user_cached:
             async with db_pool.acquire() as user_conn:
                 await user_conn.execute("""
                     INSERT INTO users (user_id, name, username, coins)
@@ -1353,15 +1409,15 @@ async def register_user_group(user, chat, context: ContextTypes.DEFAULT_TYPE = N
                     ON CONFLICT(user_id) DO UPDATE SET
                         name = EXCLUDED.name,
                         username = EXCLUDED.username
+                    WHERE users.name IS DISTINCT FROM EXCLUDED.name
+                       OR users.username IS DISTINCT FROM EXCLUDED.username
                 """, user_id, user.first_name, user.username)
+            seen_registered_users.add(user_id)
 
         if user_cached and group_cached:
             return
 
         async with db_pool.acquire() as conn:
-            if user_id:
-                seen_registered_users.add(user_id)
-
             if chat_id:
                 added_id = user.id if user and not user.is_bot else None
                 added_name = user.first_name if user and not user.is_bot else None
@@ -1420,7 +1476,7 @@ async def register_user_group(user, chat, context: ContextTypes.DEFAULT_TYPE = N
 🔗 Link: {invite_link}
 👤 Added By: {adder_text}"""
                     try:
-                        asyncio.create_task(context.bot.send_message(ADMIN_ID, log_text, parse_mode="HTML", disable_web_page_preview=True))
+                        _create_logged_task(context.bot.send_message(ADMIN_ID, log_text, parse_mode="HTML", disable_web_page_preview=True))
                     except Exception:
                         pass
 
@@ -1442,8 +1498,8 @@ async def add_coins(user_id, amount):
             """, amount, user_id)
 
 def get_mention(user_id, name):
-    clean_name = (name or "User").replace("<", "&lt;").replace(">", "&gt;")
-    return f'<a href="tg://user?id={user_id}">{clean_name}</a>'
+    clean_name = html.escape(str(name or "User"), quote=False)
+    return f'<a href="tg://user?id={int(user_id)}">{clean_name}</a>'
 
 
 async def check_force_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -1845,7 +1901,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                 await conn.execute("UPDATE users SET referred_by = $1 WHERE user_id = $2", inviter_id, user.id)
                                 await conn.execute("UPDATE users SET referral_count = referral_count + 1, coins = coins + 50 WHERE user_id = $1", inviter_id)
                                 try:
-                                    asyncio.create_task(context.bot.send_message(
+                                    _create_logged_task(context.bot.send_message(
                                         inviter_id,
                                         f"🎉 New Referral!\n{get_mention(user.id, user.first_name)} joined using your referral link. You received +50 Kachi 🩸",
                                         parse_mode="HTML"
@@ -2107,17 +2163,19 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None,
                 "used": False, "created_at": time.time(),
                 "expires_at": time.time() + 50
             }
-            active_high_rarity_quizzes[quiz_msg.message_id] = quiz_data
+            quiz_key = (chat_id, quiz_msg.message_id)
+            active_high_rarity_quizzes[quiz_key] = quiz_data
 
-            async def expire_high_rarity_quiz(message_id, expected_quiz):
+            async def expire_high_rarity_quiz(chat_id, message_id, expected_quiz):
                 await asyncio.sleep(50)
-                lock = high_quiz_locks.setdefault(message_id, asyncio.Lock())
+                quiz_key = (chat_id, message_id)
+                lock = high_quiz_locks.setdefault(quiz_key, asyncio.Lock())
                 async with lock:
-                    current_quiz = active_high_rarity_quizzes.get(message_id)
+                    current_quiz = active_high_rarity_quizzes.get(quiz_key)
                     if current_quiz is not expected_quiz or current_quiz.get("used"):
                         return
                     current_quiz["used"] = True
-                    active_high_rarity_quizzes.pop(message_id, None)
+                    active_high_rarity_quizzes.pop(quiz_key, None)
                     try:
                         await context.bot.edit_message_text(
                             chat_id=chat_id, message_id=message_id,
@@ -2129,7 +2187,7 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None,
                     # Keep the lock object: removing it while held can let a second
                     # callback create a different lock and enter concurrently.
 
-            asyncio.create_task(expire_high_rarity_quiz(quiz_msg.message_id, quiz_data))
+            _create_logged_task(expire_high_rarity_quiz(chat_id, quiz_msg.message_id, quiz_data))
             return quiz_msg
         except Exception as e:
             print(f"Could not send high-rarity quiz: {type(e).__name__}: {e}")
@@ -2165,7 +2223,7 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None,
     expires_at = time.time() + 180
     card = dict(card)
     card['file_unique_id'] = media_unique_id
-    active_card_drops[msg.message_id] = {'chat_id': chat_id, 'card': card, 'file_unique_id': media_unique_id, 'winner_id': None,
+    active_card_drops[(chat_id, msg.message_id)] = {'chat_id': chat_id, 'card': card, 'file_unique_id': media_unique_id, 'winner_id': None,
         'winner_name': None, 'ended': False, 'name_button_used': False, 'expires_at': expires_at}
     try:
         async with db_pool.acquire() as conn:
@@ -2194,7 +2252,7 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None,
             )
     except Exception as e:
         print(f"Could not persist active character spawn: {e}")
-    asyncio.create_task(run_character_drop_timer(context, msg.message_id))
+    _create_logged_task(run_character_drop_timer(context, chat_id, msg.message_id))
     return msg
 
 
@@ -2254,6 +2312,12 @@ def matches_character_answer(card_name: str, requested: str) -> bool:
 @restricted_command
 async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg, user, chat = update.effective_message, update.effective_user, update.effective_chat
+    if msg is None or user is None or chat is None or user.is_bot:
+        return
+    if db_pool is None:
+        if msg:
+            return await _safe_reply_text(msg, "⏳ Database ခဏမရနိုင်သေးပါ။ ခဏနေပြီး ပြန်ကြိုးစားပါ။")
+        return
     # Membership is checked once by spam_command_gate.
     if not context.args:
         return await _safe_reply_text(msg, "Use: /mm character name")
@@ -2270,6 +2334,8 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         async with db_pool.acquire() as conn:
             async with conn.transaction():
                 if replied_id is not None:
+                    # Always load the exact replied-to drop, including claimed/expired
+                    # rows, so we can answer "Too late" instead of silently returning.
                     drop = await conn.fetchrow(
                         "SELECT * FROM active_card_drops WHERE chat_id=$1 AND message_id=$2 FOR UPDATE",
                         chat.id, replied_id
@@ -2278,37 +2344,75 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     pending_id = pending_catch_targets.get((chat.id, user.id))
                     drop = None
                     if pending_id is not None:
+                        # Keep claimed/expired pending rows so the user gets the right status.
                         drop = await conn.fetchrow(
                             """SELECT * FROM active_card_drops
                                WHERE chat_id=$1 AND message_id=$2
-                                 AND winner_id IS NULL AND ended=FALSE AND expires_at>$3
                                FOR UPDATE""",
-                            chat.id, pending_id, now
+                            chat.id, pending_id
                         )
                         if not drop:
                             pending_catch_targets.pop((chat.id, user.id), None)
+
                     if not drop:
                         rows = await conn.fetch(
                             """SELECT * FROM active_card_drops
-                               WHERE chat_id=$1 AND ended=FALSE AND winner_id IS NULL AND expires_at>$2
+                               WHERE chat_id=$1 AND ended=FALSE AND winner_id IS NULL
+                                 AND expires_at>$2
                                ORDER BY message_id DESC FOR UPDATE""",
                             chat.id, now
                         )
-                        # Match the typed name against every live spawn before falling back to newest.
                         drop = next(
                             (r for r in rows if matches_character_answer(r['card_name'], requested)),
                             None
                         )
-                        if not drop and rows:
-                            drop = rows[0]
+
+                    # Search recently claimed/expired drops BEFORE falling back to
+                    # the newest live spawn. Otherwise a live card can hide the
+                    # matching old card and the user gets "Wrong character" instead
+                    # of the required "Too late" response.
+                    if not drop:
+                        recent_rows = await conn.fetch(
+                            """SELECT * FROM active_card_drops
+                               WHERE chat_id=$1 AND expires_at >= $2
+                               ORDER BY message_id DESC
+                               LIMIT 20 FOR UPDATE""",
+                            chat.id, now - 600
+                        )
+                        drop = next(
+                            (r for r in recent_rows
+                             if matches_character_answer(r['card_name'], requested)),
+                            None
+                        )
+
+                    # No matching live or recent closed drop: use newest live drop
+                    # only to preserve the normal wrong-name response.
+                    if not drop and rows:
+                        drop = rows[0]
 
                 # Remember whether this is a database-backed drop before local fallback.
                 drop_from_db = drop is not None
 
                 # Backward-compatible local fallback for a spawn created during DB downtime.
                 if not drop and replied_id is None:
+                    pending_id = pending_catch_targets.get((chat.id, user.id))
+                    pending_local = active_card_drops.get((chat.id, pending_id)) if pending_id is not None else None
+                    if pending_local and pending_local.get('chat_id') == chat.id:
+                        c = pending_local['card']
+                        drop = {
+                            'chat_id': chat.id, 'message_id': pending_id,
+                            'card_id': str(c.get('card_id') or ''), 'card_name': c.get('name') or '',
+                            'card_type': c.get('type'), 'file_id': c.get('file_id'),
+                            'rarity': c.get('rarity'), 'collection': c.get('collection'),
+                            'expires_at': pending_local.get('expires_at', 0),
+                            'winner_id': pending_local.get('winner_id'),
+                            'winner_name': pending_local.get('winner_name'),
+                            'ended': pending_local.get('ended', False)
+                        }
+
+                if not drop and replied_id is None:
                     local_items = [
-                        (mid, d) for mid, d in active_card_drops.items()
+                        (key[1], d) for key, d in active_card_drops.items()
                         if d.get('chat_id') == chat.id and not d.get('ended')
                         and d.get('winner_id') is None and d.get('expires_at', 0) > now
                     ]
@@ -2334,7 +2438,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         }
 
                 if not drop and replied_id is not None:
-                    local = active_card_drops.get(replied_id)
+                    local = active_card_drops.get((chat.id, replied_id))
                     if local and local.get('chat_id') == chat.id:
                         c = local['card']
                         drop = {
@@ -2346,7 +2450,10 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             'winner_name': local.get('winner_name'), 'ended': local.get('ended', False)
                         }
                 if not drop:
-                    return
+                    return await _safe_reply_text(
+                        msg,
+                        "⌛ ဒီကဒ်ကို ရှာမတွေ့တော့ပါ။ ကဒ်အသစ်ကို စောင့်ပြီး ပြန်ကောက်ပေးပါ။"
+                    )
                 if drop['winner_id'] is not None:
                     winner = get_mention(drop['winner_id'], drop['winner_name'] or 'Winner')
                     return await _safe_reply_text(
@@ -2439,12 +2546,12 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     user.id, drop['card_id']
                 ) or 1
         drop_id = drop['message_id']
-        local_drop = active_card_drops.get(drop_id)
+        local_drop = active_card_drops.get((chat.id, drop_id))
         if local_drop:
             local_drop.update({'winner_id': user.id, 'winner_name': user.first_name, 'ended': True})
         pending_catch_targets.pop((chat.id, user.id), None)
     except Exception as e:
-        print(f"Error awarding spawned card: {e}")
+        print(f"Error awarding spawned card for user {user.id} in chat {chat.id}: {type(e).__name__}: {e}")
         return await _safe_reply_text(msg, "❌ Could not award this card. Please try again.")
 
     card = {
@@ -2484,35 +2591,42 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"💰 Kachi +50"
     )
     confirmation_sent = False
-    for attempt in range(1, 4):
+    plain_catch_text = (
+        f"🦃 Congratulations, {user.first_name} You got A new Character 🧔\n"
+        f"{card.get('name') or 'Unknown'}\n"
+        f"🔭 {card.get('card_id') or 'N/A'}\n"
+        f"RARITY - {rarity_emoji} · {get_rarity_name(card.get('rarity', 'Ten'))}\n"
+        f"🎬 {collection_label}\n"
+        f"💰 Kachi +50"
+    )
+    # Try formatted text, then plain text. The final attempt is not threaded,
+    # in case Telegram rejects a reply to a deleted/inaccessible source message.
+    for attempt in range(1, 5):
+        use_html = attempt == 1
+        use_reply = attempt <= 3
         try:
             await context.bot.send_message(
                 chat_id=chat.id,
-                text=catch_text if attempt == 1 else (
-                    f"🦃 Congratulations, {user.first_name} You got A new Character 🧔\n"
-                    f"{card.get('name') or 'Unknown'}\n"
-                    f"🔭 {card.get('card_id') or 'N/A'}\n"
-                    f"RARITY - {rarity_emoji} · {get_rarity_name(card.get('rarity', 'Ten'))}\n"
-                    f"🎬 {collection_label}\n"
-                    f"💰 Kachi +50"
-                ),
-                parse_mode='HTML' if attempt == 1 else None,
-                reply_to_message_id=msg.message_id,
+                text=catch_text if use_html else plain_catch_text,
+                parse_mode='HTML' if use_html else None,
+                reply_to_message_id=msg.message_id if use_reply else None,
                 allow_sending_without_reply=True
             )
             confirmation_sent = True
             break
         except Exception as send_error:
             print(
-                f"Catch confirmation attempt {attempt}/3 failed for user {user.id}, "
-                f"chat {chat.id}: {type(send_error).__name__}: {send_error}"
+                f"Catch confirmation attempt {attempt}/4 failed for user {user.id}, "
+                f"chat {chat.id}, card {card.get('card_id')}: "
+                f"{type(send_error).__name__}: {send_error}"
             )
-            if attempt < 3:
-                await asyncio.sleep(0.7 * attempt)
+            if attempt < 4:
+                await asyncio.sleep(0.5 * attempt)
     if not confirmation_sent:
         print(
-            f"CRITICAL: card was awarded to user {user.id} but all 3 confirmation "
-            f"messages failed in chat {chat.id}; card_id={card.get('card_id')}"
+            f"CRITICAL: card was awarded to user {user.id} but all 4 confirmation "
+            f"messages failed in chat {chat.id}; card_id={card.get('card_id')}. "
+            f"Check bot send permissions, Telegram flood limits, and network errors."
         )
 
 
@@ -2559,9 +2673,9 @@ async def mm_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def kname_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     replied = msg.reply_to_message
-    if not replied or replied.message_id not in active_card_drops:
+    if not replied or (msg.chat_id, replied.message_id) not in active_card_drops:
         return await _safe_reply_text(msg, 'Reply to an active spawned card with /kname.')
-    drop = active_card_drops[replied.message_id]
+    drop = active_card_drops[(msg.chat_id, replied.message_id)]
     if drop['ended'] or time.time() >= drop['expires_at']:
         return
     claim_command = f"/mm {drop['card']['name']}"
@@ -2575,8 +2689,9 @@ async def kname_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def run_character_drop_timer(context: ContextTypes.DEFAULT_TYPE, msg_id: int):
-    drop = active_card_drops.get(msg_id)
+async def run_character_drop_timer(context: ContextTypes.DEFAULT_TYPE, chat_id: int, msg_id: int):
+    drop_key = (chat_id, msg_id)
+    drop = active_card_drops.get(drop_key)
     if not drop:
         return
     await asyncio.sleep(max(0, drop['expires_at'] - time.time()))
@@ -2594,14 +2709,14 @@ async def run_character_drop_timer(context: ContextTypes.DEFAULT_TYPE, msg_id: i
             expired = row is not None
     except Exception as e:
         print(f"Could not finalize character spawn expiry in database: {e}")
-        lock = card_drop_locks.setdefault(msg_id, asyncio.Lock())
+        lock = card_drop_locks.setdefault(drop_key, asyncio.Lock())
         async with lock:
-            current = active_card_drops.get(msg_id)
+            current = active_card_drops.get(drop_key)
             if current and current.get('winner_id') is None and not current.get('ended') and time.time() >= current['expires_at']:
                 current['ended'] = True
                 expired = True
     if expired:
-        current_drop = active_card_drops.get(msg_id)
+        current_drop = active_card_drops.get(drop_key)
         expired_card = (current_drop or {}).get('card', {})
         if not expired_card:
             try:
@@ -2644,8 +2759,8 @@ async def run_character_drop_timer(context: ContextTypes.DEFAULT_TYPE, msg_id: i
                 await context.bot.send_message(chat_id, reveal_caption, parse_mode='HTML')
             except Exception as fallback_error:
                 print(f"Could not post expired card reveal fallback: {fallback_error}")
-    active_card_drops.pop(msg_id, None)
-    card_drop_locks.pop(msg_id, None)
+    active_card_drops.pop(drop_key, None)
+    card_drop_locks.pop(drop_key, None)
 
 
 @restricted_command
@@ -3463,7 +3578,7 @@ async def kg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     prize = prizes[idx]
                     await conn.execute("UPDATE users SET coins = coins + $1 WHERE user_id = $2", prize, winner['user_id'])
                     try:
-                        asyncio.create_task(context.bot.send_message(
+                        _create_logged_task(context.bot.send_message(
                             winner['user_id'],
                             f"🏆 Daily KGAME Top Winner!\n\n"
                             f"Congratulations! You ranked #{idx+1} in Daily KGAME Top.\n"
@@ -3727,8 +3842,8 @@ async def reveal_spawn_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not replied or not user:
         return await _safe_reply_text(msg, "Reply to the dropped card with .k or /k to reveal its name.")
 
-    drop = active_card_drops.get(replied.message_id)
-    if not drop or drop.get("chat_id") != msg.chat_id:
+    drop = active_card_drops.get((msg.chat_id, replied.message_id))
+    if not drop:
         # Recover the spawn record from PostgreSQL, including recently claimed/expired
         # drops, so a local-memory miss does not produce a false "no active spawn".
         async with db_pool.acquire() as conn:
@@ -4037,9 +4152,9 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         try:
             if knft_type == "photo":
-                asyncio.create_task(context.bot.send_photo(chat_id=CARD_LOG_CHANNEL_ID, photo=knft_file_id, caption=log_text, parse_mode="HTML"))
+                _create_logged_task(context.bot.send_photo(chat_id=CARD_LOG_CHANNEL_ID, photo=knft_file_id, caption=log_text, parse_mode="HTML"))
             else:
-                asyncio.create_task(context.bot.send_video(chat_id=CARD_LOG_CHANNEL_ID, video=knft_file_id, caption=log_text, parse_mode="HTML"))
+                _create_logged_task(context.bot.send_video(chat_id=CARD_LOG_CHANNEL_ID, video=knft_file_id, caption=log_text, parse_mode="HTML"))
         except Exception as log_error:
             print(f"KNFT card log failed: {type(log_error).__name__}: {log_error}")
         return await _safe_reply_text(
@@ -4139,9 +4254,9 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         try:
             if c_type == "photo":
-                asyncio.create_task(context.bot.send_photo(chat_id=CARD_LOG_CHANNEL_ID, photo=file_id, caption=log_text, parse_mode="HTML"))
+                _create_logged_task(context.bot.send_photo(chat_id=CARD_LOG_CHANNEL_ID, photo=file_id, caption=log_text, parse_mode="HTML"))
             else:
-                asyncio.create_task(context.bot.send_video(chat_id=CARD_LOG_CHANNEL_ID, video=file_id, caption=log_text, parse_mode="HTML"))
+                _create_logged_task(context.bot.send_video(chat_id=CARD_LOG_CHANNEL_ID, video=file_id, caption=log_text, parse_mode="HTML"))
         except Exception:
             pass
 
@@ -6210,25 +6325,21 @@ TOP 10 OWNERS OF THIS CHARACTER !
         try:
             await context.bot.send_video(chat_id=chat.id, video=card['file_id'], caption=caption_text, parse_mode="HTML",
                                          reply_to_message_id=msg_id, allow_sending_without_reply=True)
-        except Exception as video_error:
-            print(f"/card send_video failed for {target_card_id}: {type(video_error).__name__}: {video_error}")
+        except Exception:
             try:
                 await context.bot.send_animation(chat_id=chat.id, animation=card['file_id'], caption=caption_text, parse_mode="HTML",
                                                  reply_to_message_id=msg_id, allow_sending_without_reply=True)
-            except Exception as animation_error:
-                print(f"/card send_animation failed for {target_card_id}: {type(animation_error).__name__}: {animation_error}")
+            except Exception:
                 await _safe_reply_text(update.effective_message, caption_text, parse_mode="HTML")
     else:
         try:
             await context.bot.send_photo(chat_id=chat.id, photo=card['file_id'], caption=caption_text, parse_mode="HTML",
                                          reply_to_message_id=msg_id, allow_sending_without_reply=True)
-        except Exception as photo_error:
-            print(f"/card send_photo failed for {target_card_id}: {type(photo_error).__name__}: {photo_error}")
+        except Exception:
             try:
                 await context.bot.send_document(chat_id=chat.id, document=card['file_id'], caption=caption_text, parse_mode="HTML",
                                                 reply_to_message_id=msg_id, allow_sending_without_reply=True)
-            except Exception as document_error:
-                print(f"/card send_document failed for {target_card_id}: {type(document_error).__name__}: {document_error}")
+            except Exception:
                 await _safe_reply_text(update.effective_message, caption_text, parse_mode="HTML")
 
 @restricted_command
@@ -6354,7 +6465,7 @@ async def run_async_broadcast(bot, chat_id, reply_msg_id, targets, status_msg_id
             pass
 
     try:
-        asyncio.create_task(bot.send_message(chat_id, f"✅ Broadcast completed! (Success: {success}/{len(targets)})"))
+        _create_logged_task(bot.send_message(chat_id, f"✅ Broadcast completed! (Success: {success}/{len(targets)})"))
     except Exception:
         pass
 
@@ -6374,7 +6485,7 @@ async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     targets = list(set(users + groups))
     status_msg = await _safe_reply_text(update.effective_message, f"🚀 Broadcasting started... (Targets: {len(targets)})")
 
-    asyncio.create_task(run_async_broadcast(
+    _create_logged_task(run_async_broadcast(
         context.bot,
         update.effective_chat.id,
         reply.message_id,
@@ -6513,10 +6624,10 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await _safe_reply_text(msg,f"✅ Sent: {successes} | Failed: {failures}")
 
 
-    asyncio.create_task(register_user_group(user, chat, context))
+    _create_logged_task(register_user_group(user, chat, context))
 
     if msg.text and msg.text.strip().lower() == ".k" and msg.reply_to_message:
-        if msg.reply_to_message.message_id in active_card_drops:
+        if (chat.id, msg.reply_to_message.message_id) in active_card_drops:
             return await reveal_spawn_name(update, context)
 
     if chat.type == "private":
@@ -6578,7 +6689,7 @@ Status: Successful ✅
 
             await _safe_reply_text(msg, receipt_sender, parse_mode="HTML")
             try:
-                asyncio.create_task(context.bot.send_message(target_id, receipt_target, parse_mode="HTML"))
+                _create_logged_task(context.bot.send_message(target_id, receipt_target, parse_mode="HTML"))
             except Exception:
                 pass
             return
@@ -6646,7 +6757,7 @@ Status: Successful ✅
                     """, chat_id, threshold)
 
                     if row and row['should_drop']:
-                        asyncio.create_task(trigger_card_drop(context, chat_id))
+                        _create_logged_task(trigger_card_drop(context, chat_id))
         except Exception as e:
             print(f"Error in group message handler: {e}")
 
@@ -6666,11 +6777,71 @@ async def trigger_card_drop(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
         try:
             async with db_pool.acquire() as conn:
                 await conn.execute(
-                    "UPDATE groups SET msg_count=94 WHERE chat_id=$1 AND msg_count=0",
+                    "UPDATE groups SET msg_count=94 WHERE chat_id=$1 AND msg_count BETWEEN 1 AND 94",
                     chat_id
                 )
         except Exception as retry_error:
             print(f"Could not restore card-drop threshold for {chat_id}: {retry_error}")
+
+
+# Tiger vs Dragon configuration and message builders.
+# Keep these values in one place so the game loop never references missing globals.
+TG_BET_SECONDS = 30
+TG_NEXT_ROUND_SECONDS = 8
+TG_MAX_BET = 100000
+TG_CARD_RANKS = [
+    ("A", 14), ("K", 13), ("Q", 12), ("J", 11),
+    ("10", 10), ("9", 9), ("8", 8), ("7", 7),
+    ("6", 6), ("5", 5), ("4", 4), ("3", 3), ("2", 2),
+]
+TG_CARD_SUITS = ("♠️", "♥️", "♦️", "♣️")
+
+
+def tg_game_text(round_state, status_line=None):
+    """Build the current Tiger vs Dragon betting post."""
+    round_id = html.escape(str(round_state.get("round_id", "—")))
+    tiger_total = int(round_state.get("tiger_total", 0) or 0)
+    dragon_total = int(round_state.get("dragon_total", 0) or 0)
+    bet_count = len(round_state.get("bets", {}))
+    status = status_line or "လောင်းကြေးဖွင့်ထားပါတယ်။ ဘက်တစ်ဘက်ကို ရွေးပြီး Bot DM မှာ Kachi ပမာဏထည့်ပါ။"
+    return (
+        "🐅 <b>TIGER VS DRAGON</b> 🐉\n"
+        f"Round: <code>{round_id}</code>\n\n"
+        f"🐅 Tiger — <b>{tiger_total:,} Kachi</b>\n"
+        f"🐉 Dragon — <b>{dragon_total:,} Kachi</b>\n"
+        f"👥 Bets: <b>{bet_count}</b>\n\n"
+        f"{html.escape(str(status))}\n"
+        f"⏳ Bet time: {TG_BET_SECONDS} seconds"
+    )
+
+
+def tg_game_keyboard(round_id, bot_username=None):
+    """Create the two betting choices for the current round."""
+    safe_round_id = str(round_id)
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🐅 TIGER", callback_data=f"tg_{safe_round_id}_T", style="success"),
+            InlineKeyboardButton("🐉 DRAGON", callback_data=f"tg_{safe_round_id}_D", style="primary"),
+        ]
+    ])
+
+
+def tg_result_text(round_state, tiger_card, dragon_card, result_label, winner_mentions):
+    """Build a settled Tiger vs Dragon result post."""
+    round_id = html.escape(str(round_state.get("round_id", "—")))
+    tiger_total = int(round_state.get("tiger_total", 0) or 0)
+    dragon_total = int(round_state.get("dragon_total", 0) or 0)
+    winners = ", ".join(winner_mentions) if winner_mentions else "ဒီပွဲမှာ အနိုင်ရသူမရှိပါ။"
+    return (
+        "🏁 <b>TIGER VS DRAGON — RESULT</b> 🏁\n"
+        f"Round: <code>{round_id}</code>\n\n"
+        f"🐅 Tiger Card: <b>{html.escape(str(tiger_card))}</b>\n"
+        f"🐉 Dragon Card: <b>{html.escape(str(dragon_card))}</b>\n\n"
+        f"<b>{html.escape(str(result_label))}</b>\n"
+        f"🐅 Tiger Bets: {tiger_total:,} Kachi\n"
+        f"🐉 Dragon Bets: {dragon_total:,} Kachi\n\n"
+        f"🏆 Winners: {winners}"
+    )
 
 
 async def tg_start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -6685,7 +6856,7 @@ async def tg_start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if tg_game_task and not tg_game_task.done():
         return await _safe_reply_text(msg, "🐅🐉 Tiger vs Dragon Game လည်ပတ်နေပြီးသားပါ။")
     tg_stop_requested = False
-    tg_game_task = asyncio.create_task(run_tg_game(context))
+    tg_game_task = _create_logged_task(run_tg_game(context))
     await _safe_reply_text(msg, "✅ Tiger vs Dragon Game ကို Main Channel မှာ စတင်လိုက်ပါပြီ။")
 
 
@@ -7447,9 +7618,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         quiz_id = query.message.message_id if query.message else None
         if quiz_id is None:
             return
-        lock = high_quiz_locks.setdefault(quiz_id, asyncio.Lock())
+        quiz_key = (query.message.chat_id, quiz_id)
+        lock = high_quiz_locks.setdefault(quiz_key, asyncio.Lock())
         async with lock:
-            quiz = active_high_rarity_quizzes.get(quiz_id)
+            quiz = active_high_rarity_quizzes.get(quiz_key)
             if not quiz or quiz.get("used"):
                 try:
                     await query.edit_message_text(
@@ -7461,7 +7633,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             if time.time() >= quiz.get("expires_at", quiz.get("created_at", 0) + 50):
                 quiz["used"] = True
-                active_high_rarity_quizzes.pop(quiz_id, None)
+                active_high_rarity_quizzes.pop(quiz_key, None)
                 try:
                     await query.edit_message_text(
                         "⌛ အချိန် 50 စက္ကန့် ပြည့်သွားပါပြီ။ ကဒ်သက်တမ်းကုန်သွားပါပြီ။",
@@ -7478,7 +7650,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             if selected != quiz["correct"]:
                 quiz["used"] = True
-                active_high_rarity_quizzes.pop(quiz_id, None)
+                active_high_rarity_quizzes.pop(quiz_key, None)
                 mention = get_mention(query.from_user.id, query.from_user.first_name)
                 try:
                     await query.edit_message_text(
@@ -7499,7 +7671,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 print(f"High rarity card post failed: {type(post_error).__name__}: {post_error}")
                 return
             quiz["used"] = True
-            active_high_rarity_quizzes.pop(quiz_id, None)
+            active_high_rarity_quizzes.pop(quiz_key, None)
             try:
                 await query.edit_message_text(
                     "✅ မှန်ကန်ပါတယ်။ High Rarity ကတ် ပေါ်လာပါပြီ။",
@@ -7737,7 +7909,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             return await query.answer()
 
-    asyncio.create_task(register_user_group(user, query.message.chat, context))
+    _create_logged_task(register_user_group(user, query.message.chat, context))
 
     if data == "k_prompt_noop":
         return await query.answer()
@@ -7748,11 +7920,11 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except (ValueError, IndexError):
             return await query.answer("This card is no longer available.", show_alert=True)
 
-        drop = active_card_drops.get(drop_id)
-        if not drop or drop["chat_id"] != chat_id:
+        drop = active_card_drops.get((chat_id, drop_id))
+        if not drop:
             return await query.answer()
 
-        lock = card_drop_locks.setdefault(drop_id, asyncio.Lock())
+        lock = card_drop_locks.setdefault((chat_id, drop_id), asyncio.Lock())
         async with lock:
             if drop["winner_id"] is not None:
                 winner = get_mention(drop["winner_id"], drop["winner_name"] or "Winner")
@@ -7882,7 +8054,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             display_name = user_row['name'] if user_row else user.first_name
 
         await query.answer("🎯 Spin started!")
-        asyncio.create_task(run_kslot_task(context.bot, chat_id, query, user.id, display_name, bet_amount))
+        _create_logged_task(run_kslot_task(context.bot, chat_id, query, user.id, display_name, bet_amount))
         return
 
     if data.startswith("buy_confirm_"):
@@ -7982,7 +8154,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if user.id != allowed_uid:
             return await query.answer("❌ This is not for you!", show_alert=True)
         try:
-            asyncio.create_task(query.message.delete())
+            _create_logged_task(query.message.delete())
         except Exception:
             pass
         await query.answer("Cancelled.")
@@ -8189,9 +8361,9 @@ Reply to a user's message and use:
 
         try:
             if c_type == "photo":
-                asyncio.create_task(context.bot.send_photo(chat_id=CARD_LOG_CHANNEL_ID, photo=file_id, caption=log_text, parse_mode="HTML"))
+                _create_logged_task(context.bot.send_photo(chat_id=CARD_LOG_CHANNEL_ID, photo=file_id, caption=log_text, parse_mode="HTML"))
             else:
-                asyncio.create_task(context.bot.send_video(chat_id=CARD_LOG_CHANNEL_ID, video=file_id, caption=log_text, parse_mode="HTML"))
+                _create_logged_task(context.bot.send_video(chat_id=CARD_LOG_CHANNEL_ID, video=file_id, caption=log_text, parse_mode="HTML"))
         except Exception:
             pass
 
@@ -8452,18 +8624,28 @@ async def post_init(app: Application):
     await init_db()
     await _load_emoji_replacement_settings()
 
-    # post_init runs before Application.start(), so use the running event loop
-    # directly instead of Application.create_task() (which warns at this stage).
-    auction_recovery_task = asyncio.create_task(
+    # post_init runs before Application.start(); create the task on the
+    # active loop directly and retain its handle for orderly shutdown.
+    auction_recovery_task = _create_logged_task(
         auction_recovery_worker(app.bot),
         name="kachi-auction-recovery",
     )
-    auction_recovery_task.add_done_callback(_log_background_task_result)
+
+
+def _auction_worker_done(task):
+    if task.cancelled():
+        return
+    try:
+        error = task.exception()
+    except asyncio.CancelledError:
+        return
+    if error is not None:
+        print(f"Auction recovery worker stopped: {type(error).__name__}: {error}")
+        print("".join(traceback.format_exception(type(error), error, error.__traceback__)))
 
 
 async def post_shutdown(app: Application):
-    # Stop the recovery worker cleanly when Railway shuts the process down.
-    global auction_recovery_task
+    global auction_recovery_task, db_pool
     task = auction_recovery_task
     auction_recovery_task = None
     if task is not None and not task.done():
@@ -8472,6 +8654,19 @@ async def post_shutdown(app: Application):
             await task
         except asyncio.CancelledError:
             pass
+
+    # Close PostgreSQL connections cleanly after background workers stop.
+    pool = db_pool
+    db_pool = None
+    if pool is not None:
+        try:
+            await pool.close()
+            print("✅ PostgreSQL connection pool closed.")
+        except Exception as close_error:
+            print(
+                f"PostgreSQL pool shutdown failed: "
+                f"{type(close_error).__name__}: {close_error}"
+            )
 
 
 async def application_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -8642,7 +8837,7 @@ async def bid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     async def finish_later():
         await asyncio.sleep(duration)
         await _finish_card_auction(context.bot, auction_id)
-    asyncio.create_task(finish_later())
+    _create_logged_task(finish_later())
 
 @restricted_command
 async def get_bid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
