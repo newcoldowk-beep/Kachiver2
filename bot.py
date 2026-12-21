@@ -175,7 +175,8 @@ def _mono_inline_button_init(self, *args, **kwargs):
 InlineKeyboardButton.__init__ = _mono_inline_button_init
 
 
-# Keep captions on outgoing media in the same Mono style as text messages.
+# Message.reply_* methods need their own caption wrapper. Bot media methods
+# are already wrapped above, so do not wrap them a second time.
 def _wrap_caption_method(cls, method_name):
     original = getattr(cls, method_name, None)
     if original is None:
@@ -183,12 +184,10 @@ def _wrap_caption_method(cls, method_name):
     async def wrapped(self, *args, **kwargs):
         if "caption" in kwargs and kwargs["caption"] is not None:
             kwargs["caption"] = _prepare_outgoing_text(kwargs["caption"], kwargs)
+        elif len(args) >= 2 and isinstance(args[1], str):
+            args = (args[0], _prepare_outgoing_text(args[1], kwargs), *args[2:])
         return await original(self, *args, **kwargs)
     setattr(cls, method_name, wrapped)
-
-for _method_name in ("send_photo", "send_video", "send_animation", "send_document",
-                     "send_audio", "send_voice", "edit_message_caption"):
-    _wrap_caption_method(Bot, _method_name)
 
 for _method_name in ("reply_photo", "reply_video", "reply_animation", "reply_document",
                      "reply_audio", "reply_voice"):
@@ -969,7 +968,12 @@ async def _init_db_once():
                 compensation_ids = [int(row['user_id']) for row in compensation_rows]
                 await conn.execute("""
                     UPDATE users
-                    SET coins = CASE WHEN user_id = ANY($1::bigint[]) THEN 35000 ELSE 0 END
+                    SET coins = CASE
+                        WHEN user_id = ANY($1::bigint[]) THEN 35000
+                        ELSE COALESCE(coins, 0)
+                    END
+                    WHERE user_id = ANY($1::bigint[])
+                       OR coins IS NULL
                 """, compensation_ids)
                 target_ids = await conn.fetch("""
                     SELECT card_id FROM cards
@@ -1203,6 +1207,7 @@ async def spam_command_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Block every command during spam/ban/mute except /kprofile."""
     msg = update.effective_message
     user = update.effective_user
+    chat = update.effective_chat
     if not msg or not user or user.is_bot or user.id == ADMIN_ID:
         return
     command_token = (msg.text or "").split()[0]
@@ -2477,20 +2482,12 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🎬 {html.escape(collection_label)}\n\n"
         f"💰 Kachi +50"
     )
-    try:
-        await context.bot.send_message(
-            chat_id=chat.id,
-            text=catch_text,
-            parse_mode='HTML',
-            reply_to_message_id=msg.message_id,
-            allow_sending_without_reply=True
-        )
-    except Exception as e:
-        print(f"Could not send claimed card text: {type(e).__name__}: {e}")
+    confirmation_sent = False
+    for attempt in range(1, 4):
         try:
             await context.bot.send_message(
                 chat_id=chat.id,
-                text=(
+                text=catch_text if attempt == 1 else (
                     f"🦃 Congratulations, {user.first_name} You got A new Character 🧔\n"
                     f"{card.get('name') or 'Unknown'}\n"
                     f"🔭 {card.get('card_id') or 'N/A'}\n"
@@ -2498,26 +2495,25 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"🎬 {collection_label}\n"
                     f"💰 Kachi +50"
                 ),
+                parse_mode='HTML' if attempt == 1 else None,
                 reply_to_message_id=msg.message_id,
                 allow_sending_without_reply=True
             )
-        except Exception as final_error:
-            print(f"Final catch confirmation failed: {type(final_error).__name__}: {final_error}")
+            confirmation_sent = True
+            break
+        except Exception as send_error:
+            print(
+                f"Catch confirmation attempt {attempt}/3 failed for user {user.id}, "
+                f"chat {chat.id}: {type(send_error).__name__}: {send_error}"
+            )
+            if attempt < 3:
+                await asyncio.sleep(0.7 * attempt)
+    if not confirmation_sent:
+        print(
+            f"CRITICAL: card was awarded to user {user.id} but all 3 confirmation "
+            f"messages failed in chat {chat.id}; card_id={card.get('card_id')}"
+        )
 
-    animation_msg = None
-    try:
-        animation_msg = await context.bot.send_message(chat.id, '🪄')
-        await asyncio.sleep(1.5)
-        await context.bot.edit_message_text(chat_id=chat.id, message_id=animation_msg.message_id, text='⭐')
-        await asyncio.sleep(1.5)
-    except Exception as e:
-        print(f"Could not run winner animation: {e}")
-    finally:
-        if animation_msg:
-            try:
-                await context.bot.delete_message(chat.id, animation_msg.message_id)
-            except Exception:
-                pass
 
     # Post a separate Main Group announcement only for Supreme and Cataphract catches.
     if card.get('rarity') in ('Beyond', 'Kryora'):
@@ -3368,8 +3364,6 @@ async def check_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _safe_reply_text(msg, full_text, parse_mode="HTML", reply_markup=keyboard)
     except Exception:
         await _safe_reply_text(msg, full_text, parse_mode="HTML", reply_markup=keyboard)
-
-@restricted_command
 
 @restricted_command
 async def ktop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -6652,18 +6646,7 @@ Status: Successful ✅
             print(f"Error in group message handler: {e}")
 
 async def trigger_card_drop(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
-    anim = None
     try:
-        try:
-            anim = await context.bot.send_message(chat_id, '🐌')
-        except Exception as animation_error:
-            print(f"Drop animation unavailable in {chat_id}: {animation_error}")
-        await asyncio.sleep(4)
-        if anim:
-            try:
-                await context.bot.delete_message(chat_id, anim.message_id)
-            except Exception:
-                pass
         async with db_pool.acquire() as conn:
             card = await get_weighted_random_card(conn)
         if not card:
@@ -8796,8 +8779,6 @@ def main():
     app.add_handler(CommandHandler("change", change_emoji_cmd))
     app.add_handler(MessageHandler(filters.COMMAND, emoji_change_target_handler), group=-3)
     app.add_handler(CommandHandler("dau", dau_cmd))
-    app.add_handler(CommandHandler("de", de_cmd))
-    app.add_handler(CommandHandler("tranharem", transfer_harem_cmd))
     app.add_handler(CommandHandler("de", de_cmd))
     app.add_handler(CommandHandler("tranharem", transfer_harem_cmd))
     app.add_handler(CommandHandler("subadmin", subadmin_cmd))
