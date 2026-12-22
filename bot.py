@@ -2344,15 +2344,24 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     pending_id = pending_catch_targets.get((chat.id, user.id))
                     drop = None
                     if pending_id is not None:
-                        # Keep claimed/expired pending rows so the user gets the right status.
                         drop = await conn.fetchrow(
                             """SELECT * FROM active_card_drops
                                WHERE chat_id=$1 AND message_id=$2
                                FOR UPDATE""",
                             chat.id, pending_id
                         )
-                        if not drop:
+                        # A pending target is only a hint from the user's latest .k
+                        # reveal. Never let an old claimed/expired card shadow a newer
+                        # live drop when the user sends /mm without replying to a card.
+                        if (
+                            not drop
+                            or drop['winner_id'] is not None
+                            or drop['ended']
+                            or float(drop['expires_at']) <= now
+                            or not matches_character_answer(drop['card_name'], requested)
+                        ):
                             pending_catch_targets.pop((chat.id, user.id), None)
+                            drop = None
 
                     if not drop:
                         rows = await conn.fetch(
