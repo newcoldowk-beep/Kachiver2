@@ -259,20 +259,22 @@ def _custom_emoji_html(emoji_id: str, fallback: str) -> str:
 
 
 def _apply_custom_emoji_replacements(value):
-    """Apply global rarity replacements and the active command's replacements."""
+    """Apply rarity, scoped spawn/catch, and command emoji replacements."""
     if not isinstance(value, str) or not value:
         return value
-    # Replace visible text only, never HTML attributes, entities or existing
-    # custom-emoji elements. Apply both maps in one pass to avoid nesting.
+
     mapping = dict(_RARITY_EMOJI_REPLACEMENTS)
     command = _EMOJI_COMMAND.get()
     if command:
         mapping.update(_COMMAND_EMOJI_REPLACEMENTS.get(command, {}))
-    mapping = {old: eid for old, eid in mapping.items() if old and eid}
-    if not mapping:
-        return value
-    # Replace an already-rendered premium emoji by its ID, not its fallback glyph.
-    # Do this once before protecting HTML tags, so replacements do not cascade.
+        if command == "d":
+            mapping.update(_DROP_EMOJI_REPLACEMENTS)
+        elif command == "g":
+            mapping.update(_GET_EMOJI_REPLACEMENTS)
+
+    mapping = {str(old): str(eid) for old, eid in mapping.items() if old and eid}
+
+    # Resolve rules that target an existing Telegram custom-emoji ID first.
     def replace_custom(match):
         old_id = match.group(1)
         replacement = mapping.get("id:" + old_id)
@@ -280,17 +282,28 @@ def _apply_custom_emoji_replacements(value):
             return match.group(0)
         fallback = html.unescape(re.sub(r"<[^>]*>", "", match.group(2))) or "⭐"
         return _render_emoji_replacement(replacement, fallback)
-    # ID rules must never match ordinary numeric text in messages.
-    mapping = {old: eid for old, eid in mapping.items() if not old.startswith("id:")}
-    if not mapping:
-        return re.sub(r'<tg-emoji\s+emoji-id="(\d+)"[^>]*>(.*?)</tg-emoji>', replace_custom, value, flags=re.I | re.S)
-    pattern = re.compile("|".join(re.escape(old) for old in sorted(mapping, key=len, reverse=True)))
-    protected = re.compile(r'(<tg-emoji\b[^>]*>.*?</tg-emoji>|<[^>]*>|&(?:#[0-9]+|#x[0-9a-fA-F]+|[a-zA-Z]+);)', re.I | re.S)
+
+    value = re.sub(
+        r'<tg-emoji\s+emoji-id="(\d+)"[^>]*>(.*?)</tg-emoji>',
+        replace_custom, value, flags=re.I | re.S
+    )
+
+    # Then replace ordinary visible emoji glyphs without touching HTML markup.
+    text_mapping = {old: eid for old, eid in mapping.items() if not old.startswith("id:")}
+    if not text_mapping:
+        return value
+    pattern = re.compile("|".join(re.escape(old) for old in sorted(text_mapping, key=len, reverse=True)))
+    protected = re.compile(
+        r'(<tg-emoji\b[^>]*>.*?</tg-emoji>|<[^>]*>|&(?:#[0-9]+|#x[0-9a-fA-F]+|[a-zA-Z]+);)',
+        re.I | re.S
+    )
     parts = protected.split(value)
     for i in range(0, len(parts), 2):
-        parts[i] = pattern.sub(lambda m: _render_emoji_replacement(mapping[m.group(0)], m.group(0)), parts[i])
-    result = "".join(parts)
-    return re.sub(r'<tg-emoji\s+emoji-id="(\d+)"[^>]*>(.*?)</tg-emoji>', replace_custom, result, flags=re.I | re.S)
+        parts[i] = pattern.sub(
+            lambda m: _render_emoji_replacement(text_mapping[m.group(0)], m.group(0)),
+            parts[i]
+        )
+    return "".join(parts)
 
 
 async def inline_emoji_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -329,12 +342,14 @@ async def inline_target_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
 async def _load_emoji_replacement_settings():
     global _RARITY_EMOJI_REPLACEMENTS, _COMMAND_EMOJI_REPLACEMENTS
+    global _DROP_EMOJI_REPLACEMENTS, _GET_EMOJI_REPLACEMENTS
     _INLINE_REPLACEMENTS.clear()
     if not db_pool:
         return
     async with db_pool.acquire() as conn:
-        rows = await conn.fetch("SELECT key, value FROM settings WHERE key LIKE 'premium_rarity:%' OR key LIKE 'premium_command:%' OR key LIKE 'premium_inline:%'")
+        rows = await conn.fetch("SELECT key, value FROM settings WHERE key LIKE 'premium_rarity:%' OR key LIKE 'premium_command:%' OR key LIKE 'premium_inline:%' OR key IN ('premium_drop:spawn', 'premium_drop:get')")
     rarity, commands = {}, {}
+    drop_map, get_map = {}, {}
     for row in rows:
         key, value = row["key"], row["value"]
         try:
@@ -344,6 +359,12 @@ async def _load_emoji_replacement_settings():
         if key.startswith("premium_inline:"):
             if isinstance(data, dict):
                 _INLINE_REPLACEMENTS[key.split(":", 1)[1]] = {str(k): str(v) for k, v in data.items() if k and v}
+        elif key == "premium_drop:spawn":
+            if isinstance(data, dict):
+                drop_map = {str(k): str(v) for k, v in data.items() if k and v}
+        elif key == "premium_drop:get":
+            if isinstance(data, dict):
+                get_map = {str(k): str(v) for k, v in data.items() if k and v}
         elif key.startswith("premium_rarity:"):
             rarity[key.split(":", 1)[1]] = str(data.get("emoji_id", ""))
         elif key.startswith("premium_command:"):
@@ -355,6 +376,8 @@ async def _load_emoji_replacement_settings():
                 commands[command] = {str(data["old"]): str(data["emoji_id"])}
     _RARITY_EMOJI_REPLACEMENTS = {k: v for k, v in rarity.items() if k and v}
     _COMMAND_EMOJI_REPLACEMENTS = {k: {old: eid for old, eid in v.items() if old and eid} for k, v in commands.items()}
+    _DROP_EMOJI_REPLACEMENTS = drop_map
+    _GET_EMOJI_REPLACEMENTS = get_map
 
 
 def _premium_emoji_id(message):
@@ -488,6 +511,86 @@ async def change_emoji_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _safe_reply_text(msg, "Which command should be changed? Send its command name, for example /tkc or /tcard.")
 
 
+async def _set_drop_or_get_emoji(update: Update, context: ContextTypes.DEFAULT_TYPE, scope: str):
+    user, msg = update.effective_user, update.effective_message
+    if not user or not msg or not await _emoji_admin_allowed(user.id):
+        return
+    replacement = _emoji_replacement_from_message(msg.reply_to_message)
+    old_emoji = " ".join(context.args).strip()
+    source_id = _premium_emoji_id(msg)
+    if source_id:
+        old_emoji = "id:" + source_id
+    if not replacement or not old_emoji:
+        command = "/d" if scope == "spawn" else "/g"
+        return await _safe_reply_text(
+            msg,
+            f"Usage: reply to the NEW emoji and send {command} OLD_EMOJI"
+        )
+
+    mapping = dict(_DROP_EMOJI_REPLACEMENTS if scope == "spawn" else _GET_EMOJI_REPLACEMENTS)
+    mapping[old_emoji] = replacement
+    setting_key = "premium_drop:spawn" if scope == "spawn" else "premium_drop:get"
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO settings(key,value) VALUES($1,$2) "
+            "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+            setting_key, json.dumps(mapping)
+        )
+    if scope == "spawn":
+        _DROP_EMOJI_REPLACEMENTS.clear()
+        _DROP_EMOJI_REPLACEMENTS.update(mapping)
+    else:
+        _GET_EMOJI_REPLACEMENTS.clear()
+        _GET_EMOJI_REPLACEMENTS.update(mapping)
+    label = "Card Spawn" if scope == "spawn" else "Card Catch Success"
+    await _safe_reply_text(msg, f"✅ {label} emoji replacement saved.")
+
+
+async def drop_emoji_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    return await _set_drop_or_get_emoji(update, context, "spawn")
+
+
+async def get_emoji_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    return await _set_drop_or_get_emoji(update, context, "get")
+
+
+async def cpe_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, msg = update.effective_user, update.effective_message
+    if not user or not await _emoji_admin_allowed(user.id):
+        return
+    lines = ["🧩 <b>Custom Premium Emoji Settings</b>"]
+    lines.append("<b>/rarity</b> — Global rarity emoji")
+    lines.append("<b>/change</b> — Command-specific emoji")
+    lines.append("<b>/d</b> — Card spawn emoji")
+    lines.append("<b>/g</b> — Card catch-success emoji")
+    lines.append("")
+    lines.append("<b>Global rarity replacements</b>")
+    if _RARITY_EMOJI_REPLACEMENTS:
+        for old, new in sorted(_RARITY_EMOJI_REPLACEMENTS.items()):
+            lines.append(f"• {html.escape(old)} → {_render_emoji_replacement(new, old)}")
+    else:
+        lines.append("• None")
+    lines.append("<b>Card spawn replacements (/d)</b>")
+    if _DROP_EMOJI_REPLACEMENTS:
+        for old, new in sorted(_DROP_EMOJI_REPLACEMENTS.items()):
+            lines.append(f"• {html.escape(old)} → {_render_emoji_replacement(new, old)}")
+    else:
+        lines.append("• None")
+    lines.append("<b>Card catch-success replacements (/g)</b>")
+    if _GET_EMOJI_REPLACEMENTS:
+        for old, new in sorted(_GET_EMOJI_REPLACEMENTS.items()):
+            lines.append(f"• {html.escape(old)} → {_render_emoji_replacement(new, old)}")
+    else:
+        lines.append("• None")
+    lines.append("<b>Command-specific replacements (/change)</b>")
+    if _COMMAND_EMOJI_REPLACEMENTS:
+        for command, mapping in sorted(_COMMAND_EMOJI_REPLACEMENTS.items()):
+            lines.append(f"• /{html.escape(command)}: {len(mapping)} replacement(s)")
+    else:
+        lines.append("• None")
+    await _safe_reply_text(msg, "\\n".join(lines), parse_mode="HTML")
+
+
 async def emoji_change_target_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg, user = update.effective_message, update.effective_user
     if not msg or not user or not msg.text or user.id not in _PENDING_EMOJI_CHANGE:
@@ -522,6 +625,8 @@ except (TypeError, ValueError) as admin_id_error:
 _EMOJI_COMMAND = contextvars.ContextVar("emoji_replacement_command", default=None)
 _RARITY_EMOJI_REPLACEMENTS = {}
 _COMMAND_EMOJI_REPLACEMENTS = {}
+_DROP_EMOJI_REPLACEMENTS = {}
+_GET_EMOJI_REPLACEMENTS = {}
 _PENDING_EMOJI_CHANGE = {}
 _EMOJI_FALLBACKS = {}
 _INLINE_REPLACEMENTS = {}
@@ -561,8 +666,6 @@ MAIN_GROUP_LINK = "https://t.me/Kachi_sGroup"
 group_threshold = {}
 pending_gifts = {}
 active_card_drops = {}  # keyed by (chat_id, message_id)
-active_high_rarity_quizzes = {}  # keyed by (chat_id, message_id)
-high_quiz_locks = {}  # keyed by (chat_id, message_id)
 active_boom_games = {}  # user_id -> active Boom session
 boom_cooldowns = {}  # user_id -> timestamp when the 60-second cooldown ends
 pending_catch_targets = {}  # (chat_id, user_id) -> spawned card message ID after .k reveal
@@ -2139,60 +2242,7 @@ async def lock_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode="HTML"
             )
 
-async def send_character_spawn(context, chat_id, card, reply_to_message_id=None, quiz_passed=False):
-    high_rarities = {"Beyond", "Kryora", "Raiden", "Monster"}
-    if card.get('rarity') in high_rarities and not quiz_passed:
-        correct = random.randint(1, 4)
-        buttons = [[
-            InlineKeyboardButton(
-                str(number),
-                callback_data=f"highquiz_{number}",
-                style="success" if number == correct else "primary"
-            )
-            for number in range(1, 5)
-        ]]
-        try:
-            quiz_msg = await context.bot.send_message(
-                chat_id, "Spawn High Rarity 🍁\nPlease Choose Correct Button",
-                reply_markup=InlineKeyboardMarkup(buttons),
-                reply_to_message_id=reply_to_message_id,
-                allow_sending_without_reply=True
-            )
-            quiz_data = {
-                "chat_id": chat_id, "card": dict(card), "correct": correct,
-                "used": False, "created_at": time.time(),
-                "expires_at": time.time() + 50
-            }
-            quiz_key = (chat_id, quiz_msg.message_id)
-            active_high_rarity_quizzes[quiz_key] = quiz_data
-
-            async def expire_high_rarity_quiz(chat_id, message_id, expected_quiz):
-                await asyncio.sleep(50)
-                quiz_key = (chat_id, message_id)
-                lock = high_quiz_locks.setdefault(quiz_key, asyncio.Lock())
-                async with lock:
-                    current_quiz = active_high_rarity_quizzes.get(quiz_key)
-                    if current_quiz is not expected_quiz or current_quiz.get("used"):
-                        return
-                    current_quiz["used"] = True
-                    active_high_rarity_quizzes.pop(quiz_key, None)
-                    try:
-                        await context.bot.edit_message_text(
-                            chat_id=chat_id, message_id=message_id,
-                            text="⌛ အချိန် 50 စက္ကန့် ပြည့်သွားပါပြီ။ ကဒ်သက်တမ်းကုန်သွားပါပြီ။",
-                            reply_markup=None
-                        )
-                    except Exception as expire_error:
-                        print(f"Could not expire high-rarity quiz {message_id}: {expire_error}")
-                    # Keep the lock object: removing it while held can let a second
-                    # callback create a different lock and enter concurrently.
-
-            _create_logged_task(expire_high_rarity_quiz(chat_id, quiz_msg.message_id, quiz_data))
-            return quiz_msg
-        except Exception as e:
-            print(f"Could not send high-rarity quiz: {type(e).__name__}: {e}")
-            return None
-
+async def send_character_spawn(context, chat_id, card, reply_to_message_id=None):
     rarity_emoji = get_rarity_emoji(card.get('rarity') or 'Ten')
     caption = (
         f"{rarity_emoji} Kachi Character Has Spawned In The Chat 🍁\n\n"
@@ -2208,14 +2258,18 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None,
             "Learn📚",
             f'<a href="{html.escape(learn_url, quote=True)}">Learn📚</a>'
         )
-        if card['type'] == 'photo':
-            msg = await context.bot.send_photo(
-                chat_id, card['file_id'], caption=caption, parse_mode='HTML'
-            )
-        else:
-            msg = await context.bot.send_video(
-                chat_id, card['file_id'], caption=caption, parse_mode='HTML'
-            )
+        emoji_token = _EMOJI_COMMAND.set("d")
+        try:
+            if card['type'] == 'photo':
+                msg = await context.bot.send_photo(
+                    chat_id, card['file_id'], caption=caption, parse_mode='HTML'
+                )
+            else:
+                msg = await context.bot.send_video(
+                    chat_id, card['file_id'], caption=caption, parse_mode='HTML'
+                )
+        finally:
+            _EMOJI_COMMAND.reset(emoji_token)
     except Exception as e:
         print(f"Could not send character spawn: {e}")
         return None
@@ -2610,27 +2664,31 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     # Try formatted text, then plain text. The final attempt is not threaded,
     # in case Telegram rejects a reply to a deleted/inaccessible source message.
-    for attempt in range(1, 5):
-        use_html = attempt == 1
-        use_reply = attempt <= 3
-        try:
-            await context.bot.send_message(
-                chat_id=chat.id,
-                text=catch_text if use_html else plain_catch_text,
-                parse_mode='HTML' if use_html else None,
-                reply_to_message_id=msg.message_id if use_reply else None,
-                allow_sending_without_reply=True
-            )
-            confirmation_sent = True
-            break
-        except Exception as send_error:
-            print(
-                f"Catch confirmation attempt {attempt}/4 failed for user {user.id}, "
-                f"chat {chat.id}, card {card.get('card_id')}: "
-                f"{type(send_error).__name__}: {send_error}"
-            )
-            if attempt < 4:
-                await asyncio.sleep(0.5 * attempt)
+    get_emoji_token = _EMOJI_COMMAND.set("g")
+    try:
+        for attempt in range(1, 5):
+            use_html = attempt == 1
+            use_reply = attempt <= 3
+            try:
+                await context.bot.send_message(
+                    chat_id=chat.id,
+                    text=catch_text if use_html else plain_catch_text,
+                    parse_mode='HTML' if use_html else None,
+                    reply_to_message_id=msg.message_id if use_reply else None,
+                    allow_sending_without_reply=True
+                )
+                confirmation_sent = True
+                break
+            except Exception as send_error:
+                print(
+                    f"Catch confirmation attempt {attempt}/4 failed for user {user.id}, "
+                    f"chat {chat.id}, card {card.get('card_id')}: "
+                    f"{type(send_error).__name__}: {send_error}"
+                )
+                if attempt < 4:
+                    await asyncio.sleep(0.5 * attempt)
+    finally:
+        _EMOJI_COMMAND.reset(get_emoji_token)
     if not confirmation_sent:
         print(
             f"CRITICAL: card was awarded to user {user.id} but all 4 confirmation "
@@ -7617,78 +7675,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if page>0: nav.append(InlineKeyboardButton("◀️ Back",callback_data=f"tdcpage_{date.isoformat()}_{page-1}"))
         if page+1<pages: nav.append(InlineKeyboardButton("Next ▶️",callback_data=f"tdcpage_{date.isoformat()}_{page+1}"))
         return await query.edit_message_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup([nav]) if nav else None)
-    if query and query.data and query.data.startswith("highquiz_"):
-        # Telegram requires callback queries to be acknowledged promptly. Sending the
-        # card may involve media + database operations, so acknowledge before doing work.
-        try:
-            await query.answer()
-        except Exception as ack_error:
-            print(f"High rarity callback acknowledgement failed: {type(ack_error).__name__}: {ack_error}")
-        quiz_id = query.message.message_id if query.message else None
-        if quiz_id is None:
-            return
-        quiz_key = (query.message.chat_id, quiz_id)
-        lock = high_quiz_locks.setdefault(quiz_key, asyncio.Lock())
-        async with lock:
-            quiz = active_high_rarity_quizzes.get(quiz_key)
-            if not quiz or quiz.get("used"):
-                try:
-                    await query.edit_message_text(
-                        "ဒီရွေးချယ်မှုကို အသုံးပြုပြီးပါပြီ။ နောက်ကတ်ကို စောင့်ပါ။",
-                        reply_markup=None
-                    )
-                except Exception:
-                    pass
-                return
-            if time.time() >= quiz.get("expires_at", quiz.get("created_at", 0) + 50):
-                quiz["used"] = True
-                active_high_rarity_quizzes.pop(quiz_key, None)
-                try:
-                    await query.edit_message_text(
-                        "⌛ အချိန် 50 စက္ကန့် ပြည့်သွားပါပြီ။ ကဒ်သက်တမ်းကုန်သွားပါပြီ။",
-                        reply_markup=None
-                    )
-                except Exception:
-                    pass
-                return
-            try:
-                selected = int(query.data.rsplit("_", 1)[1])
-            except (ValueError, IndexError):
-                return
-            if selected not in (1, 2, 3, 4):
-                return
-            if selected != quiz["correct"]:
-                quiz["used"] = True
-                active_high_rarity_quizzes.pop(quiz_key, None)
-                mention = get_mention(query.from_user.id, query.from_user.first_name)
-                try:
-                    await query.edit_message_text(
-                        f"❌ {mention} သည် အမှားကို နှိပ်လိုက်ပါပြီ။\\nနောက်ကတ်ကျမှ ထပ်ကောက်ပါ။",
-                        parse_mode="HTML", reply_markup=None
-                    )
-                except Exception:
-                    pass
-                return
-            # Do not consume the quiz until the card is successfully posted.
-            try:
-                posted = await send_character_spawn(
-                    context, quiz["chat_id"], quiz["card"], quiz_passed=True
-                )
-                if posted is None:
-                    return
-            except Exception as post_error:
-                print(f"High rarity card post failed: {type(post_error).__name__}: {post_error}")
-                return
-            quiz["used"] = True
-            active_high_rarity_quizzes.pop(quiz_key, None)
-            try:
-                await query.edit_message_text(
-                    "✅ မှန်ကန်ပါတယ်။ High Rarity ကတ် ပေါ်လာပါပြီ။",
-                    reply_markup=None
-                )
-            except Exception as edit_error:
-                print(f"High rarity success message edit failed: {type(edit_error).__name__}: {edit_error}")
-            return
     if query and query.data and query.data.startswith("kdic_"):
         data = query.data
         user = query.from_user
@@ -9008,6 +8994,9 @@ def main():
     app.add_handler(CommandHandler("rarity", rarity_emoji_cmd))
     app.add_handler(CommandHandler("rariry", rarity_emoji_cmd))
     app.add_handler(CommandHandler("change", change_emoji_cmd))
+    app.add_handler(CommandHandler("d", drop_emoji_cmd))
+    app.add_handler(CommandHandler("g", get_emoji_cmd))
+    app.add_handler(CommandHandler("cpe", cpe_cmd))
     app.add_handler(MessageHandler(filters.COMMAND, emoji_change_target_handler), group=-3)
     app.add_handler(CommandHandler("dau", dau_cmd))
     app.add_handler(CommandHandler("de", de_cmd))
