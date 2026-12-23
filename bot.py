@@ -16,7 +16,7 @@ import asyncpg
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, InputMediaPhoto, InputMediaVideo, InlineQueryResultCachedPhoto, InlineQueryResultCachedVideo, ChatPermissions, CopyTextButton, Bot, Message, CallbackQuery
 from telegram import MessageEntity
 from html.parser import HTMLParser
-from telegram.error import TelegramError, NetworkError, TimedOut, BadRequest
+from telegram.error import TelegramError, NetworkError, TimedOut, BadRequest, RetryAfter
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -220,9 +220,10 @@ def _mono_inline_button_init(self, *args, **kwargs):
                     kwargs["icon_custom_emoji_id"] = eid
                 break
     if isinstance(label, str) and "icon_custom_emoji_id" in inspect.signature(_original_inline_button_init).parameters:
-        for old, emoji_id in sorted(_RARITY_EMOJI_REPLACEMENTS.items(), key=lambda item: len(item[0]), reverse=True):
-            if label.startswith(old) and label[len(old):].startswith(" "):
-                label = label[len(old):].lstrip()
+        for old, emoji_id in sorted(_RARITY_EMOJI_REPLACEMENTS.items(), key=lambda item: len(_normalize_emoji_key(item[0])), reverse=True):
+            old_pattern = re.match(_emoji_match_pattern(old), label)
+            if old_pattern and label[old_pattern.end():].startswith(" "):
+                label = label[old_pattern.end():].lstrip()
                 if str(emoji_id).isdigit():
                     kwargs.setdefault("icon_custom_emoji_id", str(emoji_id))
                 else:
@@ -258,8 +259,29 @@ def _custom_emoji_html(emoji_id: str, fallback: str) -> str:
     return f'<tg-emoji emoji-id="{safe_id}">{safe_fallback}</tg-emoji>'
 
 
+def _normalize_emoji_key(value):
+    """Normalize emoji variation selectors so the same emoji matches everywhere."""
+    return str(value or "").replace("\ufe0f", "").replace("\ufe0e", "")
+
+
+def _lookup_emoji_replacement(mapping, emoji):
+    wanted = _normalize_emoji_key(emoji)
+    for old, replacement in mapping.items():
+        if not str(old).startswith("id:") and _normalize_emoji_key(old) == wanted:
+            return str(replacement)
+    return None
+
+
+def _emoji_match_pattern(emoji):
+    """Match an emoji whether Telegram text contains optional VS15/VS16 marks."""
+    pieces = []
+    for char in _normalize_emoji_key(emoji):
+        pieces.append(re.escape(char) + r"[\ufe0e\ufe0f]?")
+    return "".join(pieces)
+
+
 def _apply_custom_emoji_replacements(value):
-    """Apply rarity, scoped spawn/catch, and command emoji replacements."""
+    """Apply global and scoped emoji rules consistently across outgoing HTML text."""
     if not isinstance(value, str) or not value:
         return value
 
@@ -271,13 +293,11 @@ def _apply_custom_emoji_replacements(value):
             mapping.update(_DROP_EMOJI_REPLACEMENTS)
         elif command == "g":
             mapping.update(_GET_EMOJI_REPLACEMENTS)
-
     mapping = {str(old): str(eid) for old, eid in mapping.items() if old and eid}
 
-    # Resolve rules that target an existing Telegram custom-emoji ID first.
+    # Resolve mappings that target an already-rendered Premium Emoji ID first.
     def replace_custom(match):
-        old_id = match.group(1)
-        replacement = mapping.get("id:" + old_id)
+        replacement = mapping.get("id:" + match.group(1))
         if not replacement:
             return match.group(0)
         fallback = html.unescape(re.sub(r"<[^>]*>", "", match.group(2))) or "⭐"
@@ -288,21 +308,33 @@ def _apply_custom_emoji_replacements(value):
         replace_custom, value, flags=re.I | re.S
     )
 
-    # Then replace ordinary visible emoji glyphs without touching HTML markup.
-    text_mapping = {old: eid for old, eid in mapping.items() if not old.startswith("id:")}
+    # Replace visible glyphs while protecting HTML tags, attributes and entities.
+    text_mapping = [(old, eid) for old, eid in mapping.items() if not old.startswith("id:")]
     if not text_mapping:
         return value
-    pattern = re.compile("|".join(re.escape(old) for old in sorted(text_mapping, key=len, reverse=True)))
+    text_mapping.sort(key=lambda item: len(_normalize_emoji_key(item[0])), reverse=True)
+    alternatives = []
+    replacement_by_normalized = {}
+    for old, eid in text_mapping:
+        normalized = _normalize_emoji_key(old)
+        if not normalized or normalized in replacement_by_normalized:
+            continue
+        alternatives.append(_emoji_match_pattern(old))
+        replacement_by_normalized[normalized] = eid
+    if not alternatives:
+        return value
+    pattern = re.compile("|".join(alternatives))
     protected = re.compile(
         r'(<tg-emoji\b[^>]*>.*?</tg-emoji>|<[^>]*>|&(?:#[0-9]+|#x[0-9a-fA-F]+|[a-zA-Z]+);)',
         re.I | re.S
     )
     parts = protected.split(value)
     for i in range(0, len(parts), 2):
-        parts[i] = pattern.sub(
-            lambda m: _render_emoji_replacement(text_mapping[m.group(0)], m.group(0)),
-            parts[i]
-        )
+        def render(match):
+            key = _normalize_emoji_key(match.group(0))
+            replacement = replacement_by_normalized.get(key)
+            return _render_emoji_replacement(replacement, match.group(0)) if replacement else match.group(0)
+        parts[i] = pattern.sub(render, parts[i])
     return "".join(parts)
 
 
@@ -1249,9 +1281,16 @@ def get_rarity_emoji(r):
         'Hoshi': "🟣",
         'Ten': "🔵",
     }.get(r, "🔵")
-    # Keep the fallback glyph here; the outgoing-message layer converts it
-    # into Telegram's <tg-emoji> entity using the saved custom emoji ID.
+    # Keep this helper's return value as a visible glyph. The outgoing-message
+    # layer converts it to a premium emoji for normal text and HTML messages.
     return fallback
+
+
+def get_rarity_emoji_html(r):
+    """Return the saved premium rarity emoji as HTML, or its normal fallback."""
+    fallback = get_rarity_emoji(r)
+    emoji_id = _lookup_emoji_replacement(_RARITY_EMOJI_REPLACEMENTS, fallback)
+    return _custom_emoji_html(str(emoji_id), fallback) if emoji_id else fallback
 
 
 def get_rarity_name(r):
@@ -1879,11 +1918,12 @@ async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ])
     # /pre now delivers a text-only result; no card photo/video is sent.
     rarity_emoji = get_rarity_emoji(r)
+    pre_rarity_emoji = get_rarity_emoji_html(r)
     pre_result_text = (
         f"🦧 Congratulations, {get_mention(user.id, display_name)} You Got A New Characters in Pre 💥\n\n"
         f"🗾 {html.escape(str(card.get('name') or 'Unknown'))}\n"
         f"🔭 {html.escape(str(card.get('card_id') or 'N/A'))}\n"
-        f"🧣 RARITY - {rarity_emoji} · {html.escape(get_rarity_name(r))}\n"
+        f"🧣 RARITY - {pre_rarity_emoji} · {html.escape(get_rarity_name(r))}\n"
         f"🎬 {html.escape(str(col_name))}\n"
         f"🎒 Kachi Value - {html.escape(str(coin_value))}   🌍 Global Drops - {global_drop_count}"
     )
@@ -6518,23 +6558,54 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def run_async_broadcast(bot, chat_id, reply_msg_id, targets, status_msg_id):
+    """Forward in small concurrent batches while staying below Telegram's global rate limit."""
     success = 0
-    for tid in targets:
+    failed = 0
+    batch_size = 20
+
+    async def send_one(target_id):
         try:
             await bot.forward_message(
-                chat_id=tid,
+                chat_id=target_id,
                 from_chat_id=chat_id,
                 message_id=reply_msg_id
             )
-            success += 1
-            await asyncio.sleep(0.04)
-        except Exception:
-            pass
+            return True
+        except RetryAfter as error:
+            # Respect Telegram's requested wait, then make one safe retry.
+            wait_seconds = max(1.0, float(getattr(error, "retry_after", 1)))
+            await asyncio.sleep(wait_seconds)
+            try:
+                await bot.forward_message(
+                    chat_id=target_id,
+                    from_chat_id=chat_id,
+                    message_id=reply_msg_id
+                )
+                return True
+            except Exception as retry_error:
+                print(f"Broadcast retry failed for {target_id}: {type(retry_error).__name__}: {retry_error}")
+                return False
+        except Exception as error:
+            # Blocked bots, deactivated users, and inaccessible groups are expected.
+            print(f"Broadcast failed for {target_id}: {type(error).__name__}: {error}")
+            return False
+
+    for start in range(0, len(targets), batch_size):
+        batch = targets[start:start + batch_size]
+        results = await asyncio.gather(*(send_one(tid) for tid in batch))
+        success += sum(1 for result in results if result)
+        failed += len(results) - sum(1 for result in results if result)
+        if start + batch_size < len(targets):
+            # 20 forwards per second leaves headroom under Telegram's broadcast cap.
+            await asyncio.sleep(1.0)
 
     try:
-        _create_logged_task(bot.send_message(chat_id, f"✅ Broadcast completed! (Success: {success}/{len(targets)})"))
-    except Exception:
-        pass
+        await bot.send_message(
+            chat_id,
+            f"✅ Broadcast completed! (Success: {success}/{len(targets)} | Failed: {failed})"
+        )
+    except Exception as error:
+        print(f"Broadcast completion notice failed: {type(error).__name__}: {error}")
 
 @restricted_command
 async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -9041,11 +9112,18 @@ def main():
         data = (update.callback_query.data or "").lower()
         prefix = data.split("_", 1)[0]
         scope = {"kslot": "slot", "kdic": "dic", "kboom": "boom"}.get(prefix, prefix)
-        token = _INLINE_SCOPE.set(scope)
+        inline_token = _INLINE_SCOPE.set(scope)
+        # /kc's Next/Back buttons are callback queries, not /kc commands.
+        # Restore the /kc emoji scope so command-specific premium emoji rules
+        # remain active on every page instead of reverting to the old glyph.
+        emoji_scope = "kc" if prefix == "kcpage" else None
+        emoji_token = _EMOJI_COMMAND.set(emoji_scope) if emoji_scope else None
         try:
             return await callback_handler(update, context)
         finally:
-            _INLINE_SCOPE.reset(token)
+            if emoji_token is not None:
+                _EMOJI_COMMAND.reset(emoji_token)
+            _INLINE_SCOPE.reset(inline_token)
     app.add_handler(CallbackQueryHandler(scoped_callback))
     app.add_handler(InlineQueryHandler(inline_query_handler))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.VIDEO), reveal_forwarded_spawn_in_dm), group=-3)
