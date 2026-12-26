@@ -5424,16 +5424,17 @@ async def check_orin_kc_force_join(update: Update, context: ContextTypes.DEFAULT
         return True
 
     try:
-        group = await context.bot.get_chat("@OrinX_mAinGc")
+        # Check membership in the same group linked by the Force Join button.
+        group = await context.bot.get_chat("@OrinX_Group")
         member = await context.bot.get_chat_member(group.id, user.id)
         status = getattr(member, "status", "")
         is_member = status in ("member", "administrator", "creator") or (
             status == "restricted" and bool(getattr(member, "is_member", False))
         )
     except Exception as e:
-        # Do not falsely block users if Telegram cannot verify membership.
-        print(f"Orin /kc force-join check unavailable for {user.id}: {type(e).__name__}: {e}")
-        return True
+        # Fail closed: never allow /kc when Telegram cannot verify membership.
+        print(f"Orin /kc force-join check failed for {user.id}: {type(e).__name__}: {e}")
+        is_member = False
 
     if is_member:
         return True
