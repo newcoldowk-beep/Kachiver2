@@ -5449,7 +5449,7 @@ async def check_orin_kc_force_join(update: Update, context: ContextTypes.DEFAULT
         "ဒီအတွက် /pre မှာ တနေ့ 5ကြိမ်ဖောက်လို့ရအောင်လုပ်ပေးထားပါတယ်ဗျ။"
     )
     keyboard = InlineKeyboardMarkup([[
-        InlineKeyboardButton("Orin Main Group", url="https://t.me/OrinX_mAinGc")
+        InlineKeyboardButton("Orin Main Group", url="https://t.me/OrinX_Group")
     ]])
     if update.effective_message:
         await _safe_reply_text(
