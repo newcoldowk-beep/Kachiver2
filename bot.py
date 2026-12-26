@@ -1819,6 +1819,51 @@ async def gift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # /pre Command Implementation (Monster excluded; Crossverse and Supreme remain eligible)
+async def get_hk_button_markup():
+    """Return the configurable Htome Kho MLBB group link button."""
+    button_name = "လာကြ"
+    try:
+        async with db_pool.acquire() as conn:
+            saved_name = await conn.fetchval(
+                "SELECT value FROM settings WHERE key = 'hk_button_name'"
+            )
+        if saved_name:
+            button_name = str(saved_name).strip()[:64] or button_name
+    except Exception as e:
+        print(f"HK button setting read failed: {type(e).__name__}: {e}")
+    return InlineKeyboardButton(
+        button_name,
+        url="https://t.me/htone_Kho_MlbbGroup"
+    )
+
+
+async def hk_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Allow only the configured bot admin to change the group-link button label in DM."""
+    msg = update.effective_message
+    user = update.effective_user
+    chat = update.effective_chat
+    if not user or user.id != ADMIN_ID:
+        return await _safe_reply_text(msg, "❌ ဒီ Command ကို Bot Admin သာ အသုံးပြုနိုင်ပါတယ်။")
+    if not chat or chat.type != "private":
+        return await _safe_reply_text(msg, "❌ /hk ကို Bot DM မှာသာ အသုံးပြုပါ။")
+    button_name = " ".join(context.args).strip()
+    if not button_name:
+        return await _safe_reply_text(msg, "အသုံးပြုပုံ: /hk [Button နာမည်]\nဥပမာ: /hk လာကြ")
+    if len(button_name) > 64:
+        return await _safe_reply_text(msg, "❌ Button နာမည်သည် စာလုံး 64 လုံးထက် မကျော်ရပါ။")
+    try:
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO settings(key, value) VALUES('hk_button_name', $1) "
+                "ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value",
+                button_name
+            )
+    except Exception as e:
+        print(f"/hk setting save failed: {type(e).__name__}: {e}")
+        return await _safe_reply_text(msg, "❌ Button နာမည် သိမ်းဆည်း၍ မရပါ။")
+    return await _safe_reply_text(msg, f"✅ Group Button နာမည်ကို <b>{html.escape(button_name)}</b> ဟု ပြောင်းပြီးပါပြီ။", parse_mode="HTML")
+
+
 @restricted_command
 async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Membership is checked once by spam_command_gate before registered commands.
@@ -1845,17 +1890,43 @@ async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pre_count = 0
                 last_pre_reset = now
 
-            if pre_count >= 3:
-                remaining = cooldown - (now - last_pre_reset)
+            if pre_count >= 6:
+                remaining = max(0, cooldown - (now - last_pre_reset))
                 hours = remaining // 3600
                 mins = (remaining % 3600) // 60
                 secs = remaining % 60
                 time_str = f"{hours}h {mins}m {secs}s" if hours > 0 else (f"{mins}m {secs}s" if mins > 0 else f"{secs}s")
-                return await _safe_reply_text(msg, 
-                    f"⏳ မင်္ဂလာပါ {get_mention(user.id, display_name)}၊ /pre ကို တစ်နေ့လျှင် 3 ကြိမ်သာ ဖောက်ယူနိုင်ပါသည်။\n"
-                    f"⏱ ကျန်ရှိသောအချိန်: {time_str}",
+                return await _safe_reply_text(msg,
+                    f"⏳ မင်္ဂလာပါ {get_mention(user.id, display_name)}၊ /pre ကို 24 နာရီအတွင်း အများဆုံး 6 ကြိမ်သာ ဖောက်ယူနိုင်ပါသည်။\n"
+                    f"⏱ ပြန်ဖောက်ယူနိုင်ရန် ကျန်ရှိချိန်: {time_str}",
                     parse_mode="HTML"
                 )
+
+            if pre_count >= 3:
+                is_group_member = False
+                try:
+                    member = await context.bot.get_chat_member(
+                        chat_id="@htone_Kho_MlbbGroup",
+                        user_id=user.id
+                    )
+                    is_group_member = member.status in ("member", "administrator", "creator")
+                except Exception as membership_error:
+                    print(
+                        f"/pre group membership check failed for {user.id}: "
+                        f"{type(membership_error).__name__}: {membership_error}"
+                    )
+
+                if not is_group_member:
+                    join_button = await get_hk_button_markup()
+                    join_keyboard = InlineKeyboardMarkup([[join_button]])
+                    return await _safe_reply_text(
+                        msg,
+                        f"🔒 {get_mention(user.id, display_name)}၊ /pre ကို 3 ကြိမ် ဖောက်ပြီးပါပြီ။\n"
+                        "တစ်နေ့ 6 ကြိမ်အထိ ဆက်ဖောက်ချင်ပါက အောက်ပါ Group ကို Join ထားပေးပါ။\n"
+                        "Join ပြီးပါက /pre ကို ပြန်နှိပ်နိုင်ပါတယ်။",
+                        parse_mode="HTML",
+                        reply_markup=join_keyboard
+                    )
 
             card = await get_weighted_random_card(conn)
             if not card:
@@ -1913,8 +1984,10 @@ async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 ▰▰▱▱▰▰▱▱
 ❄Check /kc ❄"""
 
+    hk_button = await get_hk_button_markup()
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("Harem❄", switch_inline_query_current_chat=f"harem.{user.id}", style="success")]
+        [InlineKeyboardButton("Harem❄", switch_inline_query_current_chat=f"harem.{user.id}", style="success")],
+        [hk_button]
     ])
     # /pre now delivers a text-only result; no card photo/video is sent.
     rarity_emoji = get_rarity_emoji(r)
@@ -1952,6 +2025,7 @@ async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"🎬 {col_name}\n"
                     f"🎒 Kachi Value - {coin_value}   🌍 Global Drops - {global_drop_count}"
                 ),
+                reply_markup=keyboard,
                 reply_to_message_id=msg.message_id,
                 allow_sending_without_reply=True
             )
@@ -3619,7 +3693,11 @@ async def ktop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines.append("")
     lines.append("▰▱▰▱▰▱▰▱▰▱▰")
     text = "\n".join(lines)
-    await _safe_reply_text(update.effective_message, text, parse_mode="HTML")
+    hk_button = await get_hk_button_markup()
+    await _safe_reply_text(
+        update.effective_message, text, parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[hk_button]])
+    )
 
 @restricted_command
 async def kgtop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3905,7 +3983,11 @@ async def dailytop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             lines.append("ဒီနေ့ ကတ်ကောက်ထားသူ မရှိသေးပါ။")
         lines.extend(["", "📌 အလိုအလျောက်ကျလာတဲ့ ကတ်ကို အောင်မြင်စွာ ကောက်ယူသူများသာ ပါဝင်ပါတယ်။", "/pre ကတ်တွေ မပါဝင်ပါ။"])
-        return await _safe_reply_text(msg, "\n".join(lines), parse_mode="HTML")
+        hk_button = await get_hk_button_markup()
+        return await _safe_reply_text(
+            msg, "\n".join(lines), parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[hk_button]])
+        )
     except Exception as e:
         print(f"/dailytop failed: {type(e).__name__}: {e}")
         return await _safe_reply_text(msg, "❌ Daily Top ကို ဖတ်မရပါ။ Database error ဖြစ်နေပါတယ်။")
@@ -9097,6 +9179,7 @@ def main():
     app.add_handler(CommandHandler("stoptg", tg_stop_cmd))
     app.add_handler(CommandHandler("del", del_card_cmd))
     app.add_handler(CommandHandler("check", check_user_cmd))
+    app.add_handler(CommandHandler("hk", hk_cmd))
 
     # Bot-level Moderation Commands
     app.add_handler(CommandHandler("mute", mute_cmd))
