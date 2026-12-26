@@ -1890,43 +1890,17 @@ async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pre_count = 0
                 last_pre_reset = now
 
-            if pre_count >= 6:
+            if pre_count >= 5:
                 remaining = max(0, cooldown - (now - last_pre_reset))
                 hours = remaining // 3600
                 mins = (remaining % 3600) // 60
                 secs = remaining % 60
                 time_str = f"{hours}h {mins}m {secs}s" if hours > 0 else (f"{mins}m {secs}s" if mins > 0 else f"{secs}s")
                 return await _safe_reply_text(msg,
-                    f"⏳ မင်္ဂလာပါ {get_mention(user.id, display_name)}၊ /pre ကို 24 နာရီအတွင်း အများဆုံး 6 ကြိမ်သာ ဖောက်ယူနိုင်ပါသည်။\n"
+                    f"⏳ မင်္ဂလာပါ {get_mention(user.id, display_name)}၊ /pre ကို 24 နာရီအတွင်း အများဆုံး 5 ကြိမ်သာ ဖောက်ယူနိုင်ပါသည်။\n"
                     f"⏱ ပြန်ဖောက်ယူနိုင်ရန် ကျန်ရှိချိန်: {time_str}",
                     parse_mode="HTML"
                 )
-
-            if pre_count >= 3:
-                is_group_member = False
-                try:
-                    member = await context.bot.get_chat_member(
-                        chat_id="@htone_Kho_MlbbGroup",
-                        user_id=user.id
-                    )
-                    is_group_member = member.status in ("member", "administrator", "creator")
-                except Exception as membership_error:
-                    print(
-                        f"/pre group membership check failed for {user.id}: "
-                        f"{type(membership_error).__name__}: {membership_error}"
-                    )
-
-                if not is_group_member:
-                    join_button = await get_hk_button_markup()
-                    join_keyboard = InlineKeyboardMarkup([[join_button]])
-                    return await _safe_reply_text(
-                        msg,
-                        f"🔒 {get_mention(user.id, display_name)}၊ /pre ကို 3 ကြိမ် ဖောက်ပြီးပါပြီ။\n"
-                        "တစ်နေ့ 6 ကြိမ်အထိ ဆက်ဖောက်ချင်ပါက အောက်ပါ Group ကို Join ထားပေးပါ။\n"
-                        "Join ပြီးပါက /pre ကို ပြန်နှိပ်နိုင်ပါတယ်။",
-                        parse_mode="HTML",
-                        reply_markup=join_keyboard
-                    )
 
             card = await get_weighted_random_card(conn)
             if not card:
@@ -5443,9 +5417,52 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
             except Exception:
                 pass
 
+async def check_orin_kc_force_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Require Orin main-group membership only when using /kc."""
+    user = update.effective_user
+    if not user or user.is_bot or user.id == ADMIN_ID:
+        return True
+
+    try:
+        group = await context.bot.get_chat("@OrinX_mAinGc")
+        member = await context.bot.get_chat_member(group.id, user.id)
+        status = getattr(member, "status", "")
+        is_member = status in ("member", "administrator", "creator") or (
+            status == "restricted" and bool(getattr(member, "is_member", False))
+        )
+    except Exception as e:
+        # Do not falsely block users if Telegram cannot verify membership.
+        print(f"Orin /kc force-join check unavailable for {user.id}: {type(e).__name__}: {e}")
+        return True
+
+    if is_member:
+        return True
+
+    display_name = user.full_name or user.first_name or "User"
+    text = (
+        f"Hi {get_mention(user.id, display_name)}\n\n"
+        "Bro/sis ရေ ဒီ Groupက Orin bot main group ပါ Collectလုပ်ထားတာပါဗျ "
+        "Support ပေးကျပါဦးဗျ\n"
+        "Group တွေရှိလဲ ယူသုံးပေးကျပါဦးဗျ\n\n"
+        "နားလည်ပေးမယ်လို့မျှော်လင့်ပါတယ်ဗျ 🤍💛\n"
+        "လိုအပ်တာရှိရင်လဲ Kachi မှာ လာပြောနိုင်ပါတယ်ဗျ\n"
+        "ဒီအတွက် /pre မှာ တနေ့ 5ကြိမ်ဖောက်လို့ရအောင်လုပ်ပေးထားပါတယ်ဗျ။"
+    )
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("Orin Main Group", url="https://t.me/OrinX_mAinGc")
+    ]])
+    if update.effective_message:
+        await _safe_reply_text(
+            update.effective_message, text, parse_mode="HTML", reply_markup=keyboard
+        )
+    return False
+
+
 @restricted_command
 async def check_kc_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Membership is checked once by spam_command_gate.
+    # Main Group membership is checked by spam_command_gate; Orin membership is /kc-only.
+    if not await check_orin_kc_force_join(update, context):
+        return
     user = update.effective_user
     chat = update.effective_chat
     await register_user_group(user, chat, context)
