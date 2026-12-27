@@ -265,11 +265,36 @@ def _normalize_emoji_key(value):
 
 
 def _lookup_emoji_replacement(mapping, emoji):
-    wanted = _normalize_emoji_key(emoji)
+    """Find a replacement by visible glyph or by an explicit Telegram emoji ID."""
+    raw = str(emoji or "").strip()
+    if raw.startswith("id:"):
+        direct = mapping.get(raw)
+        if direct:
+            return str(direct)
+    wanted = _normalize_emoji_key(raw)
     for old, replacement in mapping.items():
-        if not str(old).startswith("id:") and _normalize_emoji_key(old) == wanted:
+        old = str(old)
+        if old.startswith("id:"):
+            continue
+        if _normalize_emoji_key(old) == wanted:
             return str(replacement)
     return None
+
+
+def _store_emoji_mapping(mapping, old_key, replacement):
+    """Replace an existing rule cleanly, including rules keyed by old custom IDs."""
+    old_key = str(old_key or "").strip()
+    replacement = str(replacement or "").strip()
+    if not old_key or not replacement:
+        return mapping
+    # If a previous rule used this replacement as its target, update its target too;
+    # this makes replacing an already-installed Premium Emoji work everywhere.
+    old_target = old_key[3:] if old_key.startswith("id:") else None
+    for key, value in list(mapping.items()):
+        if old_target and str(value) == old_target:
+            mapping[key] = replacement
+    mapping[old_key] = replacement
+    return mapping
 
 
 def _emoji_match_pattern(emoji):
@@ -500,28 +525,29 @@ async def punadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def rarity_emoji_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user, msg = update.effective_user, update.effective_message
-    if not user or not await _emoji_admin_allowed(user.id):
+    if not user or not msg or not await _emoji_admin_allowed(user.id):
         return
-    replied = msg.reply_to_message if msg else None
-    replacement = _emoji_replacement_from_message(replied)
+    replacement = _emoji_replacement_from_message(msg.reply_to_message)
     old_emoji = " ".join(context.args).strip()
-    # A premium emoji in the command identifies the old custom emoji by ID.
-    # Alternatively, use id:123456789 as the source.
     source_id = _premium_emoji_id(msg)
     if source_id:
         old_emoji = "id:" + source_id
-    elif old_emoji.startswith("id:") and old_emoji[3:].isdigit():
-        pass
+    elif old_emoji.isdigit():
+        old_emoji = "id:" + old_emoji
     if not replacement or not old_emoji:
-        return await _safe_reply_text(msg, "Reply to a Premium or normal Emoji with /rarity OLD_EMOJI")
+        return await _safe_reply_text(msg, "Reply to the NEW emoji and send /rarity OLD_EMOJI (or /rarity id:OLD_EMOJI_ID).")
+    mapping = dict(_RARITY_EMOJI_REPLACEMENTS)
+    _store_emoji_mapping(mapping, old_emoji, replacement)
     async with db_pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
-            "premium_rarity:" + old_emoji,
-            json.dumps({"emoji_id": replacement})
-        )
-    _RARITY_EMOJI_REPLACEMENTS[old_emoji] = replacement
-    await _safe_reply_text(msg, "✅ Rarity emoji replacement saved everywhere it appears.")
+        await conn.execute("DELETE FROM settings WHERE key LIKE 'premium_rarity:%'")
+        for old, emoji_id in mapping.items():
+            await conn.execute(
+                "INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+                "premium_rarity:" + old, json.dumps({"emoji_id": emoji_id})
+            )
+    _RARITY_EMOJI_REPLACEMENTS.clear()
+    _RARITY_EMOJI_REPLACEMENTS.update(mapping)
+    await _safe_reply_text(msg, "✅ Rarity emoji updated. The previous Premium Emoji mapping has been replaced.")
 
 
 async def change_emoji_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -535,10 +561,10 @@ async def change_emoji_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     source_id = _premium_emoji_id(msg)
     if source_id:
         old_emoji = "id:" + source_id
-    elif old_emoji.startswith("id:") and old_emoji[3:].isdigit():
-        pass
+    elif old_emoji.isdigit():
+        old_emoji = "id:" + old_emoji
     if not replacement or not old_emoji:
-        return await _safe_reply_text(msg, "Reply to a Premium or normal Emoji with /change OLD_EMOJI")
+        return await _safe_reply_text(msg, "Reply to the NEW emoji and send /change OLD_EMOJI (or /change id:OLD_EMOJI_ID).")
     _PENDING_EMOJI_CHANGE[user.id] = {"old": old_emoji, "emoji_id": replacement}
     await _safe_reply_text(msg, "Which command should be changed? Send its command name, for example /tkc or /tcard.")
 
@@ -552,30 +578,24 @@ async def _set_drop_or_get_emoji(update: Update, context: ContextTypes.DEFAULT_T
     source_id = _premium_emoji_id(msg)
     if source_id:
         old_emoji = "id:" + source_id
+    elif old_emoji.isdigit():
+        old_emoji = "id:" + old_emoji
     if not replacement or not old_emoji:
         command = "/d" if scope == "spawn" else "/g"
-        return await _safe_reply_text(
-            msg,
-            f"Usage: reply to the NEW emoji and send {command} OLD_EMOJI"
-        )
-
-    mapping = dict(_DROP_EMOJI_REPLACEMENTS if scope == "spawn" else _GET_EMOJI_REPLACEMENTS)
-    mapping[old_emoji] = replacement
+        return await _safe_reply_text(msg, f"Reply to the NEW emoji and send {command} OLD_EMOJI (or {command} id:OLD_EMOJI_ID).")
+    current = _DROP_EMOJI_REPLACEMENTS if scope == "spawn" else _GET_EMOJI_REPLACEMENTS
+    mapping = dict(current)
+    _store_emoji_mapping(mapping, old_emoji, replacement)
     setting_key = "premium_drop:spawn" if scope == "spawn" else "premium_drop:get"
     async with db_pool.acquire() as conn:
         await conn.execute(
-            "INSERT INTO settings(key,value) VALUES($1,$2) "
-            "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+            "INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
             setting_key, json.dumps(mapping)
         )
-    if scope == "spawn":
-        _DROP_EMOJI_REPLACEMENTS.clear()
-        _DROP_EMOJI_REPLACEMENTS.update(mapping)
-    else:
-        _GET_EMOJI_REPLACEMENTS.clear()
-        _GET_EMOJI_REPLACEMENTS.update(mapping)
+    current.clear()
+    current.update(mapping)
     label = "Card Spawn" if scope == "spawn" else "Card Catch Success"
-    await _safe_reply_text(msg, f"✅ {label} emoji replacement saved.")
+    await _safe_reply_text(msg, f"✅ {label} emoji updated. Previous mapping replaced.")
 
 
 async def drop_emoji_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -638,7 +658,7 @@ async def emoji_change_target_handler(update: Update, context: ContextTypes.DEFA
     # and /tcard targets the existing /card command.
     command = {"tkc": "kc", "tcard": "card"}.get(target[1:], target[1:])
     mapping = dict(_COMMAND_EMOJI_REPLACEMENTS.get(command, {}))
-    mapping[pending["old"]] = pending["emoji_id"]
+    _store_emoji_mapping(mapping, pending["old"], pending["emoji_id"])
     async with db_pool.acquire() as conn:
         await conn.execute("INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", "premium_command:" + command, json.dumps({"replacements": mapping}))
     _COMMAND_EMOJI_REPLACEMENTS[command] = mapping
@@ -3045,55 +3065,69 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
 
-    text = """⚡ Admin Commands
+    text = """⚡ <b>ADMIN COMMANDS</b>
 
-👑 Main Admin Commands:
-1. /dau - View today's Daily Active Users
-2. /de [user_id] [card_id ...] - Remove selected cards from a user's harem
-3. /de [user_id] harem - Remove the user's entire harem
-4. /tranharem [user_id] give [user_id] - Transfer an entire harem
-5. /k [user_id] [amount] - Add/remove Kachi
-6. /kcreset [amount] - Reset all Kachi balances
-7. /addadmin [user_id] - Add Card Admin
-8. /unadmin [user_id] - Remove Card Admin
-9. /got [card_id] - Get a card
-10. /add - Add card (reply to media)
-11. /spw [card_id] - Spawn card in current group
-12. /spwg [Group ID] [Card ID] - Spawn selected card in a group
-13. /bid [Card ID] [Starting Price] [Stop Time] - Start auction in @beyondpoe
-14. /get [Amount] - Place auction bid
-15. /giftcode [Card ID] [User Limit] - Create card gift code
-16. /giftcode [CODE] - Claim card gift code
-17. /giftgp [Group Link] - Create group gift
-18. /rngift - Random group gift tool
-19. /del [Card ID/Name] - Delete card
-20. /cardlist - View all cards
-21. /seelock - View card lock status
-22. /glist - View groups
-23. /stats - View bot statistics
-24. /broadcast - Broadcast message
-25. /check [user_id] - Check user profile
-26. /send - Send message to groups
-27. /kac [user_id] [amount] - Manage Kachi
-28. /code [Amount] [Code] [User Limit] - Create Kachi redeem code
-29. /edname [Card ID] - Edit card name
-30. /cll [Card ID ...] - Remove card collection
-31. /ncll - Browse collections
-32. /cad [Card ID] [1x/2x] - Add card copies
-33. /see - Browse cards by rarity
-34. /collection - View collections
-35. /mute [ID] [Time] [Reason] - Mute user
-36. /umute [ID] - Unmute user
-37. /ban [ID] [Reason] - Ban user
-38. /unban [ID] - Unban user
-39. /nban - Ban by replying to a message
-40. /nunban [ID] - Remove name-based ban
-41. /nmute [ID] [Time] - Name-based mute
-42. /numute [ID] - Remove name-based mute
-43. /tg - Start Tiger Dragon game
-44. /stoptg - Stop Tiger Dragon game
+<b>👑 Main Admin / Owner Commands</b>
+/dau — Daily Active Users
+/de [user_id] [card_id ...] — Remove selected cards / harem
+/tranharem [user_id] give [user_id] — Transfer harem
+/k [user_id] [amount] — Add/remove Kachi
+/kcreset [amount] — Reset Kachi balances
+/padmin [user_id] — Add Premium Emoji Admin
+/cadmin — List Premium Emoji Admins
+/punadmin [user_id] — Remove Premium Emoji Admin
+/addadmin [user_id] — Add Card Admin
+/unadmin [user_id] — Remove Card Admin
+/broadcast — Broadcast message
+/send — Send message to groups
+/stats — Bot statistics
+/glist — List groups
+/check [user_id] — Check user profile
+/kac [user_id] [amount] — Manage Kachi
+/code [amount] [code] [limit] — Create Kachi redeem code
+/mute [ID] [time] [reason] — Mute user
+/umute [ID] — Unmute user
+/ban [ID] [reason] — Ban user
+/unban [ID] — Unban user
+/nban — Name-based ban by reply
+/nunban [ID] — Remove name-based ban
+/nmute [ID] [time] — Name-based mute
+/numute [ID] — Remove name-based mute
+/tg — Start Tiger Dragon game
+/stoptg — Stop Tiger Dragon game
 
-Card Admin tools may also include /edname, /cll, /ncll, /cad, /see and /collection."""
+<b>🎴 Card / Group Admin Commands</b>
+/giftgp [group link] — Create group gift
+/edit [card ID ...] — Edit card rarity
+/rngift — Random group gift
+/knft — KNFT tools
+/collection — Browse collections
+/cardlist — List all cards
+/seelock — View card locks
+/see — Browse cards by rarity
+/got [card ID] — Get a card
+/add — Add card (reply to media)
+/del [card ID/name] — Delete card
+/spw [card ID] — Spawn card in current group
+/spwg [group ID] [card ID] — Spawn card in a group
+/bid [card ID] [price] [stop time] — Start auction
+/get [amount] — Place auction bid
+/giftcode [card ID] [limit] — Create card gift code
+/giftcode [code] — Claim card gift code
+/cll [card ID ...] — Edit/remove collection
+/ncll — Browse collections
+/cad [card ID] [1x/2x] — Claim card copies
+/guide — Show guide settings
+
+<b>✨ Premium Emoji Admin Commands</b>
+/rarity — Set/replace global rarity emoji
+/change — Set/replace emoji for a selected command
+/d — Set/replace card-spawn emoji
+/g — Set/replace card-catch emoji
+/cpe — View current emoji mappings
+
+<b>အသုံးပြုခွင့်</b>
+/admin ကို Bot Owner ID တစ်ခုတည်းသာ ဖွင့်ကြည့်နိုင်ပါတယ်။ အထက်ပါ command တချို့မှာ သက်ဆိုင်ရာ Card Admin / Premium Emoji Admin ခွင့်ပြုချက် လိုအပ်ပါတယ်။"""
 
     await _safe_reply_text(update.effective_message, text, parse_mode="HTML")
 
