@@ -1318,15 +1318,23 @@ def get_rarity_emoji(r):
     return fallback
 
 
+def get_command_emoji_html(command, fallback):
+    """Return a command-specific Premium Emoji, falling back to the visible glyph."""
+    command_mapping = _COMMAND_EMOJI_REPLACEMENTS.get(str(command or "").lower(), {})
+    emoji_id = _lookup_emoji_replacement(command_mapping, fallback)
+    return _render_emoji_replacement(emoji_id, fallback) if emoji_id else fallback
+
+
 def get_rarity_emoji_html(r):
     """Return the command-scoped or global Premium Emoji for a rarity."""
     fallback = get_rarity_emoji(r)
 
-    # /change rules are scoped to the active command. KFC previously ignored
-    # its own saved rule here and only checked the global /rarity mapping.
+    # /change rules are scoped to the active command.
     command = _EMOJI_COMMAND.get()
-    command_mapping = _COMMAND_EMOJI_REPLACEMENTS.get(command, {}) if command else {}
-    emoji_id = _lookup_emoji_replacement(command_mapping, fallback)
+    emoji_id = _lookup_emoji_replacement(
+        _COMMAND_EMOJI_REPLACEMENTS.get(command, {}) if command else {},
+        fallback
+    )
 
     # Global /rarity remains the fallback for every command, including KFC.
     if not emoji_id:
@@ -5643,10 +5651,10 @@ async def render_kfc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, p
             total = total_counts.get(collection, 0)
             lines.extend([
                 f"🌞 Character, <b>{card_name}</b>",
-                f"☔ ID, <code>{card_id}</code>  ❄ Rarity, {rarity_emoji}",
+                f"☔ ID, <code>{card_id}</code>  {get_command_emoji_html('kfc', '❄')} Rarity, {rarity_emoji}",
                 f"🎩 Collection, <b>{html.escape(clean_collection)}</b> ({owned}/{total})",
                 "",
-                "-------------------🐌-------------------",
+                f"-------------------{get_command_emoji_html('kfc', '🐌')}-------------------",
                 ""
             ])
 
@@ -9514,12 +9522,12 @@ def main():
     app.add_handler(MessageHandler(filters.ALL & (~filters.COMMAND), message_handler))
 
     # Scope command-specific emoji replacements to the command currently running.
-    for handler_group in app.handlers.values():
-        for handler in handler_group:
+    for handler_group in app.handlers.values():command
+        for handler in hander_group:
             if isinstance(handler, CommandHandler):
                 original_callback = handler.callback
                 command_names = handler.commands
-                command_name = next(iter(command_names), None) if command_names else None
+                command_name = next(iter(d_names), None) if command_names else None
                 if command_name:
                     async def _scoped_callback(update, context, _callback=original_callback, _name=command_name):
                         token = _EMOJI_COMMAND.set(str(_name).lower())
