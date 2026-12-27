@@ -566,7 +566,7 @@ async def change_emoji_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not replacement or not old_emoji:
         return await _safe_reply_text(msg, "Reply to the NEW emoji and send /change OLD_EMOJI (or /change id:OLD_EMOJI_ID).")
     _PENDING_EMOJI_CHANGE[user.id] = {"old": old_emoji, "emoji_id": replacement}
-    await _safe_reply_text(msg, "Which command should be changed? Send its command name, for example /tkc or /tcard.")
+    await _safe_reply_text(msg, "Which command should be changed? Send its command name, for example /tkc, /tcard, or /tkfc.")
 
 
 async def _set_drop_or_get_emoji(update: Update, context: ContextTypes.DEFAULT_TYPE, scope: str):
@@ -652,11 +652,11 @@ async def emoji_change_target_handler(update: Update, context: ContextTypes.DEFA
         return
     target = msg.text.strip().split()[0].lower()
     if not target.startswith("/") or not re.fullmatch(r"/[a-z0-9_]{1,32}", target):
-        return await _safe_reply_text(msg, "Send a valid command such as /tkc or /tcard.")
+        return await _safe_reply_text(msg, "Send a valid command such as /tkc, /tcard, or /tkfc.")
     pending = _PENDING_EMOJI_CHANGE.pop(user.id)
     # Friendly selector aliases: /tkc targets the existing /kc command,
     # and /tcard targets the existing /card command.
-    command = {"tkc": "kc", "tcard": "card"}.get(target[1:], target[1:])
+    command = {"tkc": "kc", "tcard": "card", "tkfc": "kfc"}.get(target[1:], target[1:])
     mapping = dict(_COMMAND_EMOJI_REPLACEMENTS.get(command, {}))
     _store_emoji_mapping(mapping, pending["old"], pending["emoji_id"])
     async with db_pool.acquire() as conn:
