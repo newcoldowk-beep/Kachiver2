@@ -5469,6 +5469,94 @@ async def check_kc_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await register_user_group(user, chat, context)
     await render_kc_view(update, context, page=0, owner_id=user.id)
 
+async def render_kfc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, page: int = 0, owner_id: int = None):
+    """Render the separate five-card-per-page KFC gallery."""
+    user = update_or_query.effective_user if isinstance(update_or_query, Update) else update_or_query.from_user
+    target_id = owner_id if owner_id is not None else user.id
+
+    async with db_pool.acquire() as conn:
+        user_row = await conn.fetchrow("SELECT name FROM users WHERE user_id = $1", target_id)
+        display_name = user_row['name'] if user_row and user_row['name'] else user.first_name
+        cards = await conn.fetch(
+            "SELECT c.card_id, c.name, c.rarity, c.collection, uc.amount "
+            "FROM user_cards uc JOIN cards c ON c.card_id = uc.card_id "
+            "WHERE uc.user_id = $1 AND uc.amount > 0 "
+            "ORDER BY COALESCE(NULLIF(TRIM(c.collection), ''), 'N/A') ASC, c.card_id ASC",
+            target_id
+        )
+        owned_rows = await conn.fetch(
+            "SELECT COALESCE(NULLIF(TRIM(c.collection), ''), 'N/A') AS collection, "
+            "COUNT(DISTINCT c.card_id) AS total FROM user_cards uc "
+            "JOIN cards c ON c.card_id = uc.card_id "
+            "WHERE uc.user_id = $1 AND uc.amount > 0 "
+            "GROUP BY COALESCE(NULLIF(TRIM(c.collection), ''), 'N/A')",
+            target_id
+        )
+        total_rows = await conn.fetch(
+            "SELECT COALESCE(NULLIF(TRIM(collection), ''), 'N/A') AS collection, COUNT(*) AS total "
+            "FROM cards GROUP BY COALESCE(NULLIF(TRIM(collection), ''), 'N/A')"
+        )
+        all_owned_total = await conn.fetchval(
+            "SELECT COALESCE(SUM(amount), 0) FROM user_cards WHERE user_id = $1", target_id
+        )
+
+    owned_counts = {r['collection']: int(r['total']) for r in owned_rows}
+    total_counts = {r['collection']: int(r['total']) for r in total_rows}
+    per_page = 5
+    total_cards = len(cards)
+    total_pages = max(1, (total_cards + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    current_cards = cards[page * per_page:(page + 1) * per_page]
+
+    mention = get_mention(target_id, display_name)
+    lines = [f"{mention} K𝚏ᴄ 𝐆𝐚𝐥𝐥𝐞𝐫ʏ ᴘᴀɢᴇ:({page + 1}/{total_pages})",
+             "-------------------🐌-------------------"]
+    if not current_cards:
+        lines.append("No cards found.")
+    else:
+        for card in current_cards:
+            collection = (str(card.get('collection') or 'N/A').strip() or 'N/A')
+            clean_collection = re.sub(r"^🎞\s*", "", collection).strip()
+            clean_collection = re.sub(r"\s+\[", "[", clean_collection)
+            card_name = html.escape(str(card.get('name') or 'Unknown'))
+            card_id = html.escape(str(card.get('card_id')))
+            rarity_emoji = get_rarity_emoji(card.get('rarity'))
+            owned = owned_counts.get(collection, 0)
+            total = total_counts.get(collection, 0)
+            lines.extend([
+                f"🌞Cʜᴀʀᴀᴄᴛᴇʀ,{card_name}",
+                f"    ☔ ɪᴅ,{card_id} ❄ Rᴀʀɪᴛʏ,{rarity_emoji}",
+                f"🎩 ᴄᴏʟʟᴇᴄᴛɪᴏɴ,{html.escape(clean_collection)}({owned}/{total})",
+                "-------------------🐌-------------------"
+            ])
+
+    keyboard_rows = []
+    nav_row = []
+    if page > 0:
+        nav_row.append(InlineKeyboardButton("◀️ Back", callback_data=f"kfcpage_{page - 1}_{target_id}"))
+    if page < total_pages - 1:
+        nav_row.append(InlineKeyboardButton("Next ▶️", callback_data=f"kfcpage_{page + 1}_{target_id}"))
+    if nav_row:
+        keyboard_rows.append(nav_row)
+    keyboard_rows.append([
+        InlineKeyboardButton("🍓Harem", switch_inline_query_current_chat=f"harem.{target_id}", style="success")
+    ])
+    markup = InlineKeyboardMarkup(keyboard_rows)
+    full_text = "\n".join(lines)
+
+    if isinstance(update_or_query, Update):
+        return await _safe_reply_text(update_or_query.effective_message, full_text, parse_mode="HTML", reply_markup=markup)
+    return await update_or_query.edit_message_text(text=full_text, parse_mode="HTML", reply_markup=markup)
+
+
+@restricted_command
+async def kfc_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Uses the existing main-group gate only; no Orin-specific force join.
+    user = update.effective_user
+    await register_user_group(user, update.effective_chat, context)
+    await render_kfc_view(update, context, page=0, owner_id=user.id)
+
+
 @restricted_command
 async def kachi_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Membership is checked once by spam_command_gate.
@@ -8655,6 +8743,16 @@ Reply to a user's message and use:
                     print(f"Gift confirmation fallback failed: {type(send_error).__name__}: {send_error}")
             return await query.answer("Gift sent successfully!")
 
+    if data.startswith("kfcpage_"):
+        parts = data.split("_")
+        page = int(parts[1])
+        target_id = int(parts[2])
+        if user.id != target_id:
+            return await query.answer("❌ Not your /kfc gallery.", show_alert=True)
+        await render_kfc_view(query, context, page=page, owner_id=target_id)
+        await query.answer()
+        return
+
     if data.startswith("kcpage_"):
         parts = data.split("_")
         page = int(parts[1])
@@ -9127,6 +9225,7 @@ def main():
     app.add_handler(CommandHandler("gift", gift_cmd))
     app.add_handler(CommandHandler("giftgp", giftgp_cmd))
     app.add_handler(CommandHandler("kc", check_kc_cmd))
+    app.add_handler(CommandHandler("kfc", kfc_cmd))
     app.add_handler(CommandHandler("kprofile", kprofile_cmd))
     app.add_handler(CommandHandler("khmode", khmode_cmd))
     app.add_handler(CommandHandler("resethmode", resethmode_cmd))
