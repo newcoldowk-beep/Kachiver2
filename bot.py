@@ -2026,19 +2026,40 @@ async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🎒 Kachi Value - {html.escape(str(coin_value))}   🌍 Global Drops - {global_drop_count}"
     )
     try:
-        await context.bot.send_message(
-            chat_id=chat.id,
-            text=pre_result_text,
-            parse_mode="HTML",
-            reply_markup=keyboard,
-            reply_to_message_id=msg.message_id,
-            allow_sending_without_reply=True
-        )
+        # Show the card media together with its /pre result caption.
+        if card.get('file_id') and card.get('type') == 'photo':
+            await context.bot.send_photo(
+                chat_id=chat.id,
+                photo=card['file_id'],
+                caption=pre_result_text,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+                reply_to_message_id=msg.message_id,
+                allow_sending_without_reply=True
+            )
+        elif card.get('file_id') and card.get('type') == 'video':
+            await context.bot.send_video(
+                chat_id=chat.id,
+                video=card['file_id'],
+                caption=pre_result_text,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+                reply_to_message_id=msg.message_id,
+                allow_sending_without_reply=True
+            )
+        else:
+            await context.bot.send_message(
+                chat_id=chat.id,
+                text=pre_result_text,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+                reply_to_message_id=msg.message_id,
+                allow_sending_without_reply=True
+            )
     except Exception as send_error:
-        print(f"/pre text delivery failed for card {card.get('card_id')}: {type(send_error).__name__}: {send_error}")
+        print(f"/pre media/text delivery failed for card {card.get('card_id')}: {type(send_error).__name__}: {send_error}")
         try:
-            # A short retry handles transient Telegram/network failures without
-            # requiring the user to issue /pre again (which would consume a use).
+            # Fall back to text if Telegram cannot deliver the card media.
             await asyncio.sleep(0.8)
             await context.bot.send_message(
                 chat_id=chat.id,
@@ -5646,7 +5667,6 @@ async def render_kfc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, p
                 f"☔ ID, <code>{card_id}</code>  ❄ Rarity, {rarity_emoji}",
                 f"🎩 Collection, <b>{html.escape(clean_collection)}</b> ({owned}/{total})",
                 "",
-                "-------------------🐌-------------------",
                 ""
             ])
 
