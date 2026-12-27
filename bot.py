@@ -717,6 +717,9 @@ MAIN_GROUP_LINK = "https://t.me/Kachi_sGroup"
 # Global Memory Stores (Non-blocking per user/action)
 group_threshold = {}
 pending_gifts = {}
+# /giftgp claims arriving close together are collected into one group summary.
+giftgp_result_batches = {}
+giftgp_result_lock = asyncio.Lock()
 active_card_drops = {}  # keyed by (chat_id, message_id)
 active_boom_games = {}  # user_id -> active Boom session
 boom_cooldowns = {}  # user_id -> timestamp when the 60-second cooldown ends
@@ -1886,6 +1889,31 @@ async def eg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return prompt
 
 
+async def _sendeg_background(bot, draft, group_ids, admin_chat_id):
+    """Deliver Events without keeping the /sendeg command update locked."""
+    keyboard = None
+    if draft.get("link"):
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔗 Join / View", url=draft["link"])]] )
+    sent = failed = 0
+    for group_id in group_ids:
+        try:
+            await bot.send_message(
+                chat_id=int(group_id), text=draft["text"], reply_markup=keyboard,
+                disable_web_page_preview=True
+            )
+            sent += 1
+        except Exception as exc:
+            failed += 1
+            print(f"/sendeg failed for {group_id}: {type(exc).__name__}: {exc}")
+    try:
+        await bot.send_message(
+            chat_id=admin_chat_id,
+            text=f"✅ Events ပို့ပြီးပါပြီ။\nSent: {sent}\nFailed: {failed}"
+        )
+    except Exception as exc:
+        print(f"/sendeg report failed: {type(exc).__name__}: {exc}")
+
+
 async def sendeg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user, msg = update.effective_user, update.effective_message
     if not user or user.id != ADMIN_ID:
@@ -1901,18 +1929,42 @@ async def sendeg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     group_ids = draft.get("group_ids") or []
     if not group_ids:
         return await _safe_reply_text(msg, "❌ Access စစ်ဆေးထားတဲ့ Group မရှိပါ။ /eg ပြန်လုပ်ပါ။")
-    keyboard = None
-    if draft.get("link"):
-        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔗 Join / View", url=draft["link"])]] )
-    sent = failed = 0
-    for group_id in group_ids:
-        try:
-            await context.bot.send_message(chat_id=int(group_id), text=draft["text"], reply_markup=keyboard, disable_web_page_preview=True)
-            sent += 1
-        except Exception as exc:
-            failed += 1
-            print(f"/sendeg failed for {group_id}: {type(exc).__name__}: {exc}")
-    await _safe_reply_text(msg, f"✅ Events ပို့ပြီးပါပြီ။\nSent: {sent}\nFailed: {failed}")
+    # Schedule delivery and release the command lane immediately so other commands work.
+    _create_logged_task(
+        _sendeg_background(context.bot, draft, list(group_ids), msg.chat_id),
+        name="sendeg-broadcast"
+    )
+    return await _safe_reply_text(msg, f"📤 Events ပို့ခြင်း စတင်ပါပြီ။\nGroups: {len(group_ids)}\nပြီးဆုံးသည်နှင့် Result ပို့ပေးပါမယ်။")
+
+
+async def _flush_giftgp_result_batch(bot, chat_id):
+    # Small collection window groups near-simultaneous claims into one readable list.
+    await asyncio.sleep(1.0)
+    async with giftgp_result_lock:
+        batch = giftgp_result_batches.pop(chat_id, None)
+    if not batch:
+        return
+    lines = ["🎁 <b>Group Gift Results</b>"]
+    for entry in batch:
+        lines.append(f"\n👤 {entry['user']}")
+        lines.extend(entry["cards"])
+    try:
+        await bot.send_message(chat_id=chat_id, text="\n".join(lines), parse_mode="HTML")
+    except Exception as exc:
+        print(f"giftgp result summary failed for {chat_id}: {type(exc).__name__}: {exc}")
+
+
+async def _queue_giftgp_result(bot, chat_id, user_line, card_lines):
+    async with giftgp_result_lock:
+        batch = giftgp_result_batches.get(chat_id)
+        if batch is None:
+            batch = []
+            giftgp_result_batches[chat_id] = batch
+            _create_logged_task(
+                _flush_giftgp_result_batch(bot, chat_id),
+                name=f"giftgp-summary-{chat_id}"
+            )
+        batch.append({"user": user_line, "cards": list(card_lines)})
 
 
 async def gift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1930,7 +1982,6 @@ async def gift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return await _safe_reply_text(msg, "❌ ဒီ Group ရဲ့ Gift Setting မပြည့်စုံသေးပါ။ Bot Admin ကို ဆက်သွယ်ပါ။")
             await register_user_group(user, chat, context)
             claimed_lines = []
-            media_cards = []
             async with db_pool.acquire() as conn:
                 async with conn.transaction():
                     claimed_user = await conn.fetchval(
@@ -1942,7 +1993,7 @@ async def gift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         return await _safe_reply_text(msg, "🎁 ဒီ Group မှာ Gift ကို ရယူပြီးသားပါ။")
                     for rarity, amount in distribution.items():
                         rows = await conn.fetch(
-                            "SELECT card_id,name,type,file_id,rarity,collection FROM cards WHERE is_locked=FALSE AND rarity=$1 AND file_id IS NOT NULL AND type IN ('photo','video') ORDER BY RANDOM() LIMIT $2",
+                            "SELECT card_id,name,rarity,collection FROM cards WHERE is_locked=FALSE AND rarity=$1 AND file_id IS NOT NULL AND type IN ('photo','video') ORDER BY RANDOM() LIMIT $2",
                             rarity, amount
                         )
                         if len(rows) < amount:
@@ -1953,19 +2004,16 @@ async def gift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                 "INSERT INTO giftgp_claims(chat_id,user_id,card_id,rarity,claimed_at) VALUES($1,$2,$3,$4,$5)",
                                 chat.id, user.id, str(card["card_id"]), rarity, int(time.time())
                             )
-                            claimed_lines.append(f"• {html.escape(card['name'] or 'Unknown')} — {html.escape(str(card['card_id']))} · {html.escape(get_rarity_display(rarity))}")
-                            media_cards.append(card)
-            result = "🎁 <b>Group Gift Claimed!</b>\n\n" + "\n".join(claimed_lines)
-            await _safe_reply_text(msg, result, parse_mode="HTML")
-            # Deliver card art after the claim summary; one media per card keeps every reward visible.
-            for card in media_cards:
-                try:
-                    if card["type"] == "video":
-                        await context.bot.send_video(chat_id=chat.id, video=card["file_id"], caption=f"{html.escape(card['name'] or 'Unknown')} · {html.escape(get_rarity_display(card['rarity']))}", parse_mode="HTML")
-                    else:
-                        await context.bot.send_photo(chat_id=chat.id, photo=card["file_id"], caption=f"{html.escape(card['name'] or 'Unknown')} · {html.escape(get_rarity_display(card['rarity']))}", parse_mode="HTML")
-                except Exception as media_exc:
-                    print(f"giftgp media send failed: {type(media_exc).__name__}: {media_exc}")
+                            claimed_lines.append(
+                                f"• ID: <code>{html.escape(str(card['card_id']))}</code> | "
+                                f"Rarity: {html.escape(get_rarity_display(card.get('rarity') or rarity))} | "
+                                f"Name: {html.escape(card.get('name') or 'Unknown')} | "
+                                f"Collection: {html.escape(card.get('collection') or 'N/A')}"
+                            )
+            display_name = user.full_name or user.first_name or "User"
+            await _queue_giftgp_result(
+                context.bot, chat.id, get_mention(user.id, display_name), claimed_lines
+            )
             return
 
         # Backward-compatible legacy one-card global gift configuration.
