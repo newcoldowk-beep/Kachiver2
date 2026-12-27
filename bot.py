@@ -689,7 +689,7 @@ _INLINE_SCOPE = contextvars.ContextVar("inline_emoji_scope", default=None)
 # Commands reserved for the single main bot admin. Unauthorized users are
 # stopped silently before their command handler can send any reply.
 ADMIN_ONLY_COMMANDS = {
-    "/giftgp", "/addadmin", "/unadmin", "/spw",
+    "/giftgp", "/stgiftgp", "/newgiftgp", "/eg", "/sendeg", "/addadmin", "/unadmin", "/spw",
     "/admin", "/kcreset", "/mute", "/ban", "/nban",
     "/nunban", "/nmute", "/numute", "/umute", "/unban", "/check",
     "/code", "/kac", "/send", "/seelock", "/glist", "/stats",
@@ -990,6 +990,20 @@ async def _init_db_once():
                 chat_id BIGINT NOT NULL,
                 user_id BIGINT NOT NULL,
                 card_id TEXT NOT NULL,
+                claimed_at BIGINT NOT NULL DEFAULT 0,
+                PRIMARY KEY (chat_id, user_id)
+            );
+            CREATE TABLE IF NOT EXISTS giftgp_claims (
+                chat_id BIGINT NOT NULL,
+                user_id BIGINT NOT NULL,
+                card_id TEXT NOT NULL,
+                rarity TEXT NOT NULL,
+                claimed_at BIGINT NOT NULL DEFAULT 0,
+                PRIMARY KEY (chat_id, user_id, card_id)
+            );
+            CREATE TABLE IF NOT EXISTS giftgp_user_claims (
+                chat_id BIGINT NOT NULL,
+                user_id BIGINT NOT NULL,
                 claimed_at BIGINT NOT NULL DEFAULT 0,
                 PRIMARY KEY (chat_id, user_id)
             );
@@ -1499,10 +1513,13 @@ async def spam_command_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not chat or chat.type not in ("group", "supergroup"):
             raise ApplicationHandlerStop
         async with db_pool.acquire() as conn:
+            group_config = await conn.fetchval(
+                "SELECT value FROM settings WHERE key = $1", f"giftgp_config:{chat.id}"
+            )
             allowed_gift_group = await conn.fetchval(
                 "SELECT value FROM settings WHERE key = 'global_gift_group_id'"
             )
-        if not allowed_gift_group or str(chat.id) != str(allowed_gift_group):
+        if not group_config and (not allowed_gift_group or str(chat.id) != str(allowed_gift_group)):
             raise ApplicationHandlerStop
     # Force-join is a command gate only. Ordinary messages, callbacks and inline
     # queries are intentionally not blocked by group membership.
@@ -1760,63 +1777,184 @@ async def check_main_group_restriction(update: Update, context: ContextTypes.DEF
             return False
     return True
 
-# Configure the single group allowed to use the one-time Global Gift.
+# Admin-only Events and per-group Gift configuration workflows.
+async def _resolve_gift_group_target(context, raw_target):
+    target = str(raw_target or "").strip()
+    if not target:
+        raise ValueError("Group ID သို့မဟုတ် Public Group Link ထည့်ပါ။")
+    if re.fullmatch(r"-100\d+", target) or re.fullmatch(r"-\d+", target):
+        chat = await context.bot.get_chat(int(target))
+    elif target.startswith("@"):
+        chat = await context.bot.get_chat(target)
+    elif re.match(r"https?://t\.me/", target, re.I):
+        tail = target.split("t.me/", 1)[1].split("?", 1)[0].strip("/")
+        if tail.startswith("+") or tail.startswith("joinchat/"):
+            raise ValueError("Private invite link တစ်ခုတည်းနဲ့ Group ID ကို Telegram က မဖော်ပြပေးပါ။ Private Group အတွက် Group ID ပို့ပေးပါ။")
+        username = tail.split("/", 1)[0]
+        chat = await context.bot.get_chat("@" + username)
+    else:
+        try:
+            chat = await context.bot.get_chat(int(target))
+        except (ValueError, TelegramError):
+            raise ValueError("Group ID သို့မဟုတ် Public Group Link မှန်ကန်စွာ ထည့်ပါ။")
+    if chat.type not in ("group", "supergroup"):
+        raise ValueError("ထည့်ထားတဲ့ Target က Group / Supergroup မဟုတ်ပါဘူး။")
+    return chat
+
+
+def _giftgp_rarity_keyboard():
+    labels = [
+        ("Beyond", "🪞 Supreme"), ("Kryora", "✨ Cataphract"),
+        ("Raiden", "⚡ Crossverse"), ("Monster", "🧪 Monster"),
+        ("Yugen", "⚜️ Divine"), ("Shinsei", "💮 Mystical"),
+        ("Kiwami", "🟡 Legendary"), ("Kami", "🟠 Rare"),
+        ("Hoshi", "🟣 Uncommon"), ("Ten", "🔵 Common"),
+    ]
+    rows = [[InlineKeyboardButton(label, callback_data=f"ggp_r_{rarity}")] for rarity, label in labels]
+    rows.append([InlineKeyboardButton("✅ Access", callback_data="ggp_access"), InlineKeyboardButton("❌ Cancel", callback_data="ggp_cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
 async def giftgp_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    msg = update.effective_message
+    user, msg = update.effective_user, update.effective_message
     if not user or user.id != ADMIN_ID:
-        return await _safe_reply_text(msg, "❌ ဒီ command ကို Bot Admin တစ်ယောက်တည်းသာ သုံးနိုင်ပါတယ်။")
+        return await _safe_reply_text(msg, "❌ Admin only.")
     if len(context.args) != 1:
-        return await _safe_reply_text(
-            msg,
-            "အသုံးပြုပုံ: /giftgp <Public Group Link သို့မဟုတ် Group ID>\n"
-            "ဥပမာ: /giftgp https://t.me/YourGroup\n"
-            "သို့မဟုတ် /giftgp -1001234567890"
-        )
-
-    target = context.args[0].strip()
+        return await _safe_reply_text(msg, "အသုံးပြုပုံ: /giftgp [Group ID သို့မဟုတ် Public Group Link]\nPrivate Group အတွက် Group ID ကို အသုံးပြုပါ။")
     try:
-        if target.startswith("https://t.me/") or target.startswith("http://t.me/"):
-            tail = target.split("t.me/", 1)[1].strip("/")
-            if not tail or tail.startswith("+") or tail.startswith("joinchat/"):
-                return await _safe_reply_text(msg, "❌ Public Group Link သို့မဟုတ် Group ID ကိုသာ ထည့်ပေးပါ။")
-            username = tail.split("/", 1)[0].split("?", 1)[0]
-            target_chat = await context.bot.get_chat("@" + username.lstrip("@"))
-        elif target.startswith("@"):
-            target_chat = await context.bot.get_chat(target)
-        else:
-            target_chat = await context.bot.get_chat(int(target))
+        target_chat = await _resolve_gift_group_target(context, context.args[0])
+    except Exception as exc:
+        return await _safe_reply_text(msg, f"❌ {html.escape(str(exc))}", parse_mode="HTML")
+    context.user_data["giftgp_wizard"] = {"chat_id": target_chat.id, "title": target_chat.title or "Group", "step": "limit", "distribution": {}}
+    await _safe_reply_text(msg, f"🎁 Gift Group: <b>{html.escape(target_chat.title or str(target_chat.id))}</b>\nID: <code>{target_chat.id}</code>\n\nUser တစ်ယောက် အများဆုံး ကတ်ဘယ်နှစ်ကတ် ရယူခွင့်ပေးမလဲ? နံပါတ်ပို့ပါ။\n\nCancel: /cancel", parse_mode="HTML")
 
-        if target_chat.type not in ("group", "supergroup"):
-            return await _safe_reply_text(msg, "❌ ထည့်ထားတဲ့ Link / ID က Group မဟုတ်ပါဘူး။")
+
+async def stgiftgp_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, msg = update.effective_user, update.effective_message
+    if not user or user.id != ADMIN_ID:
+        return await _safe_reply_text(msg, "❌ Admin only.")
+    if len(context.args) != 1:
+        return await _safe_reply_text(msg, "အသုံးပြုပုံ: /stgiftgp [Group ID သို့မဟုတ် Public Group Link]")
+    try:
+        target = await _resolve_gift_group_target(context, context.args[0])
         async with db_pool.acquire() as conn:
-            await conn.execute(
-                "INSERT INTO settings (key, value) VALUES ('global_gift_group_id', $1) "
-                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-                str(target_chat.id)
-            )
-        group_label = f"@{target_chat.username}" if target_chat.username else (target_chat.title or str(target_chat.id))
-        await _safe_reply_text(msg, f"✅ Global Gift Group သတ်မှတ်ပြီးပါပြီ။\nGroup: {html.escape(group_label)}\nID: <code>{target_chat.id}</code>", parse_mode="HTML")
-    except (ValueError, TelegramError) as e:
-        print(f"/giftgp resolve failed: {type(e).__name__}: {e}")
-        await _safe_reply_text(msg, "❌ Group Link / ID ကို မသိနိုင်ပါ။ Public Group Link သို့မဟုတ် မှန်ကန်တဲ့ Group ID ထည့်ပါ။ Bot ကို အဲ့ဒီ Group ထဲထည့်ထားဖို့လည်း လိုပါတယ်။")
-    except Exception as e:
-        print(f"/giftgp failed: {type(e).__name__}: {e}")
-        await _safe_reply_text(msg, "❌ Group သတ်မှတ်ရာမှာ အမှားဖြစ်နေပါတယ်။")
+            await conn.execute("DELETE FROM settings WHERE key=$1", f"giftgp_config:{target.id}")
+            await conn.execute("DELETE FROM settings WHERE key='global_gift_group_id' AND value=$1", str(target.id))
+        return await _safe_reply_text(msg, f"✅ {html.escape(target.title or str(target.id))} အတွက် Gift ကို ပိတ်ပြီးပါပြီ။", parse_mode="HTML")
+    except Exception as exc:
+        return await _safe_reply_text(msg, f"❌ {html.escape(str(exc))}", parse_mode="HTML")
+
+
+async def newgiftgp_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, msg = update.effective_user, update.effective_message
+    if not user or user.id != ADMIN_ID:
+        return await _safe_reply_text(msg, "❌ Admin only.")
+    if len(context.args) != 1:
+        return await _safe_reply_text(msg, "အသုံးပြုပုံ: /newgiftgp [Group ID သို့မဟုတ် Public Group Link]")
+    try:
+        target = await _resolve_gift_group_target(context, context.args[0])
+        async with db_pool.acquire() as conn:
+            await conn.execute("DELETE FROM giftgp_claims WHERE chat_id=$1", target.id)
+            await conn.execute("DELETE FROM giftgp_user_claims WHERE chat_id=$1", target.id)
+            await conn.execute("DELETE FROM gift_claims WHERE chat_id=$1", target.id)
+        return await _safe_reply_text(msg, f"✅ {html.escape(target.title or str(target.id))} ရဲ့ Gift Claim တွေ Reset လုပ်ပြီးပါပြီ။ အရင်က ဖောက်ဖူးသူတွေလည်း ပြန်ဖောက်နိုင်ပါပြီ။", parse_mode="HTML")
+    except Exception as exc:
+        return await _safe_reply_text(msg, f"❌ {html.escape(str(exc))}", parse_mode="HTML")
+
+
+async def eg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, msg = update.effective_user, update.effective_message
+    if not user or user.id != ADMIN_ID:
+        return await _safe_reply_text(msg, "❌ Admin only.")
+    context.user_data["eg_wizard"] = {"step": "text"}
+    return await _safe_reply_text(msg, "📣 Events အတွက် ပို့ချင်တဲ့ စာသားကို ပို့ပေးပါ။")
+
+
+async def sendeg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, msg = update.effective_user, update.effective_message
+    if not user or user.id != ADMIN_ID:
+        return await _safe_reply_text(msg, "❌ Admin only.")
+    async with db_pool.acquire() as conn:
+        raw = await conn.fetchval("SELECT value FROM settings WHERE key='events_active_draft'")
+    if not raw:
+        return await _safe_reply_text(msg, "❌ ပို့ရန် Events မရှိသေးပါ။ အရင် /eg လုပ်ပြီး Access နှိပ်ပါ။")
+    try:
+        draft = json.loads(raw)
+    except Exception:
+        return await _safe_reply_text(msg, "❌ Events data မမှန်ပါ။ /eg နဲ့ အသစ်ပြန်လုပ်ပါ။")
+    group_ids = draft.get("group_ids") or []
+    if not group_ids:
+        return await _safe_reply_text(msg, "❌ Access စစ်ဆေးထားတဲ့ Group မရှိပါ။ /eg ပြန်လုပ်ပါ။")
+    keyboard = None
+    if draft.get("link"):
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔗 Join / View", url=draft["link"])]] )
+    sent = failed = 0
+    for group_id in group_ids:
+        try:
+            await context.bot.send_message(chat_id=int(group_id), text=draft["text"], reply_markup=keyboard, disable_web_page_preview=True)
+            sent += 1
+        except Exception as exc:
+            failed += 1
+            print(f"/sendeg failed for {group_id}: {type(exc).__name__}: {exc}")
+    await _safe_reply_text(msg, f"✅ Events ပို့ပြီးပါပြီ။\nSent: {sent}\nFailed: {failed}")
 
 
 async def gift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    chat = update.effective_chat
-    msg = update.effective_message
+    user, chat, msg = update.effective_user, update.effective_chat, update.effective_message
     if not user or not chat or chat.type not in ("group", "supergroup"):
         return
-
     try:
         async with db_pool.acquire() as conn:
-            configured_group = await conn.fetchval(
-                "SELECT value FROM settings WHERE key = 'global_gift_group_id'"
-            )
+            raw_config = await conn.fetchval("SELECT value FROM settings WHERE key=$1", f"giftgp_config:{chat.id}")
+        if raw_config:
+            config = json.loads(raw_config)
+            distribution = {str(k): int(v) for k, v in (config.get("distribution") or {}).items() if int(v) > 0}
+            max_cards = int(config.get("max_cards") or sum(distribution.values()))
+            if not distribution or sum(distribution.values()) != max_cards:
+                return await _safe_reply_text(msg, "❌ ဒီ Group ရဲ့ Gift Setting မပြည့်စုံသေးပါ။ Bot Admin ကို ဆက်သွယ်ပါ။")
+            await register_user_group(user, chat, context)
+            claimed_lines = []
+            media_cards = []
+            async with db_pool.acquire() as conn:
+                async with conn.transaction():
+                    claimed_user = await conn.fetchval(
+                        "INSERT INTO giftgp_user_claims(chat_id,user_id,claimed_at) VALUES($1,$2,$3) "
+                        "ON CONFLICT(chat_id,user_id) DO NOTHING RETURNING user_id",
+                        chat.id, user.id, int(time.time())
+                    )
+                    if not claimed_user:
+                        return await _safe_reply_text(msg, "🎁 ဒီ Group မှာ Gift ကို ရယူပြီးသားပါ။")
+                    for rarity, amount in distribution.items():
+                        rows = await conn.fetch(
+                            "SELECT card_id,name,type,file_id,rarity,collection FROM cards WHERE is_locked=FALSE AND rarity=$1 AND file_id IS NOT NULL AND type IN ('photo','video') ORDER BY RANDOM() LIMIT $2",
+                            rarity, amount
+                        )
+                        if len(rows) < amount:
+                            raise ValueError(f"{get_rarity_name(rarity)} အတွက် ကတ် {amount} ကတ် မလုံလောက်ပါ။")
+                        for card in rows:
+                            await add_user_card_with_limit(conn, user.id, card["card_id"], 1)
+                            await conn.execute(
+                                "INSERT INTO giftgp_claims(chat_id,user_id,card_id,rarity,claimed_at) VALUES($1,$2,$3,$4,$5)",
+                                chat.id, user.id, str(card["card_id"]), rarity, int(time.time())
+                            )
+                            claimed_lines.append(f"• {html.escape(card['name'] or 'Unknown')} — {html.escape(str(card['card_id']))} · {html.escape(get_rarity_display(rarity))}")
+                            media_cards.append(card)
+            result = "🎁 <b>Group Gift Claimed!</b>\n\n" + "\n".join(claimed_lines)
+            await _safe_reply_text(msg, result, parse_mode="HTML")
+            # Deliver card art after the claim summary; one media per card keeps every reward visible.
+            for card in media_cards:
+                try:
+                    if card["type"] == "video":
+                        await context.bot.send_video(chat_id=chat.id, video=card["file_id"], caption=f"{html.escape(card['name'] or 'Unknown')} · {html.escape(get_rarity_display(card['rarity']))}", parse_mode="HTML")
+                    else:
+                        await context.bot.send_photo(chat_id=chat.id, photo=card["file_id"], caption=f"{html.escape(card['name'] or 'Unknown')} · {html.escape(get_rarity_display(card['rarity']))}", parse_mode="HTML")
+                except Exception as media_exc:
+                    print(f"giftgp media send failed: {type(media_exc).__name__}: {media_exc}")
+            return
+
+        # Backward-compatible legacy one-card global gift configuration.
+        async with db_pool.acquire() as conn:
+            configured_group = await conn.fetchval("SELECT value FROM settings WHERE key = 'global_gift_group_id'")
         if not configured_group or str(chat.id) != str(configured_group):
             return
         await register_user_group(user, chat, context)
@@ -1825,48 +1963,23 @@ async def gift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 card = await get_weighted_random_card(conn)
                 if not card:
                     return await _safe_reply_text(msg, "❌ Gift ပေးဖို့ ကဒ်မရှိသေးပါဘူး။")
-
                 claimed = await conn.fetchval(
-                    "INSERT INTO gift_claims (chat_id, user_id, card_id, claimed_at) "
-                    "VALUES ($1, $2, $3, $4) ON CONFLICT (chat_id, user_id) DO NOTHING "
-                    "RETURNING user_id",
+                    "INSERT INTO gift_claims (chat_id, user_id, card_id, claimed_at) VALUES ($1,$2,$3,$4) ON CONFLICT (chat_id,user_id) DO NOTHING RETURNING user_id",
                     chat.id, user.id, card["card_id"], int(time.time())
                 )
                 if not claimed:
-                    return await _safe_reply_text(msg, "🎁 ဒီ Group မှာ Gift ကို ရယူပြီးသားပါ။ User တစ်ယောက် တစ်ကဒ်ပဲ ရယူနိုင်ပါတယ်။")
-
+                    return await _safe_reply_text(msg, "🎁 ဒီ Group မှာ Gift ကို ရယူပြီးသားပါ။")
                 await add_user_card_with_limit(conn, user.id, card["card_id"], 1)
-                global_count = await conn.fetchval(
-                    "SELECT COALESCE(SUM(amount), 0) FROM user_cards WHERE card_id = $1",
-                    card["card_id"]
-                )
-
         display_name = user.full_name or user.first_name or "User"
-        collection = html.escape((card.get("collection") or "N/A").strip() or "N/A")
-        card_name = html.escape(card.get("name") or "Unknown")
-        rarity = get_rarity_display(card.get("rarity") or "Ten")
-        caption = (
-            "🎁 <b>Global Gift</b>\n\n"
-            f"Character Name : {card_name}\n"
-            f"ID : <code>{html.escape(str(card['card_id']))}</code>\n"
-            f"{collection} / {rarity}\n"
-            f"Gift ဖောက်သူ : {get_mention(user.id, display_name)}\n\n"
-            f"Global Drop - {global_count}"
-        )
-        keyboard = InlineKeyboardMarkup([[
-            InlineKeyboardButton("Harem ❄️", switch_inline_query_current_chat=f"harem.{user.id}", style="success")
-        ]])
-        try:
-            if card.get("type") == "photo":
-                await msg.reply_photo(card["file_id"], caption=caption, parse_mode="HTML", reply_markup=keyboard, allow_sending_without_reply=True)
-            else:
-                await msg.reply_video(card["file_id"], caption=caption, parse_mode="HTML", reply_markup=keyboard, allow_sending_without_reply=True)
-        except Exception as media_error:
-            print(f"Global gift media send failed: {type(media_error).__name__}: {media_error}")
-            await _safe_reply_text(msg, caption, parse_mode="HTML", reply_markup=keyboard)
+        caption = ("🎁 <b>Global Gift</b>\n\n" f"Character Name : {html.escape(card.get('name') or 'Unknown')}\n" f"ID : <code>{html.escape(str(card['card_id']))}</code>\n" f"{html.escape(card.get('collection') or 'N/A')} / {get_rarity_display(card.get('rarity') or 'Ten')}\n" f"Gift ဖောက်သူ : {get_mention(user.id, display_name)}")
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Harem ❄️", switch_inline_query_current_chat=f"harem.{user.id}", style="success")]])
+        if card.get("type") == "photo":
+            await msg.reply_photo(card["file_id"], caption=caption, parse_mode="HTML", reply_markup=keyboard)
+        else:
+            await msg.reply_video(card["file_id"], caption=caption, parse_mode="HTML", reply_markup=keyboard)
     except Exception as e:
         print(f"/gift failed: {type(e).__name__}: {e}")
-        await _safe_reply_text(msg, "❌ Gift ပေးရာမှာ အမှားဖြစ်နေပါတယ်။ ခဏနေမှ ထပ်စမ်းပါ။")
+        await _safe_reply_text(msg, f"❌ Gift ပေးရာမှာ အမှားဖြစ်နေပါတယ်။ {html.escape(str(e))}", parse_mode="HTML")
 
 
 # /pre Command Implementation (Monster excluded; Crossverse and Supreme remain eligible)
@@ -5647,8 +5760,8 @@ async def render_kfc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, p
 
     mention = get_mention(target_id, display_name)
     title = f"🎨 Character Collector' {mention}"
-    mode_label = f"\n🎯 Rarity Mode: {html.escape(get_rarity_display(rarity_mode))}" if rarity_mode else ""
-    lines = [f"{title}\n🌍 Global Harem page ({page + 1}/{total_pages}){mode_label}", "", "🍀 Collection"]
+    # Keep the gallery header clean; selected rarity mode is reflected by the cards shown.
+    lines = [f"{title}\n🌍 Global Harem page ({page + 1}/{total_pages})"]
 
     if not current_cards:
         lines.append("<i>No cards found.</i>")
@@ -5666,7 +5779,6 @@ async def render_kfc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, p
                 f"🌞 Character, <b>{card_name}</b>",
                 f"☔ ID, <code>{card_id}</code>  ❄ Rarity, {rarity_emoji}",
                 f"🎩 Collection, <b>{html.escape(clean_collection)}</b> ({owned}/{total})",
-                "",
                 ""
             ])
 
@@ -7028,6 +7140,58 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not chat or not msg or not user or user.is_bot:
         return
 
+    # Admin-only text steps for Events and Gift Group setup.
+    if chat.type == "private" and user.id == ADMIN_ID and msg.text and not msg.text.startswith("/"):
+        eg_state = context.user_data.get("eg_wizard")
+        if eg_state:
+            if eg_state.get("step") == "text":
+                eg_state["text"] = msg.text.strip()
+                if not eg_state["text"]:
+                    return await _safe_reply_text(msg, "စာသားအလွတ် မဖြစ်ရပါ။ Events စာသားကို ပြန်ပို့ပါ။")
+                eg_state["step"] = "link_choice"
+                keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("ထည့်မယ်", callback_data="eg_link_yes"), InlineKeyboardButton("မထည့်ဘူး", callback_data="eg_link_no")], [InlineKeyboardButton("Cancel", callback_data="eg_cancel")]])
+                return await _safe_reply_text(msg, "🔗 GP link / Channel link ထည့်မလား?", reply_markup=keyboard)
+            if eg_state.get("step") == "link":
+                link = msg.text.strip()
+                if not re.match(r"https?://t\.me/", link, re.I):
+                    return await _safe_reply_text(msg, "❌ t.me public/private link ကို ပို့ပေးပါ။")
+                eg_state["link"] = link
+                eg_state["step"] = "preview"
+                keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔗 Join / View", url=link)], [InlineKeyboardButton("Access", callback_data="eg_access"), InlineKeyboardButton("Cancel", callback_data="eg_cancel")]])
+                return await _safe_reply_text(msg, "📣 <b>Events Preview</b>\n\n" + html.escape(eg_state["text"]), parse_mode="HTML", reply_markup=keyboard, disable_web_page_preview=True)
+        gift_state = context.user_data.get("giftgp_wizard")
+        if gift_state:
+            if gift_state.get("step") == "limit":
+                try:
+                    limit = int(msg.text.strip())
+                    if limit < 1 or limit > 30:
+                        raise ValueError
+                except ValueError:
+                    return await _safe_reply_text(msg, "❌ 1 မှ 30 အတွင်း နံပါတ်တစ်ခု ပို့ပါ။")
+                gift_state["max_cards"] = limit
+                gift_state["step"] = "rarities"
+                return await _safe_reply_text(msg, f"အများဆုံး {limit} ကတ်အတွက် Rarity တစ်ခုချင်းစီကို ရွေးပြီး ပေးမယ့်အရေအတွက် ထည့်ပါ။\nရွေးထားပြီး: 0/{limit}", reply_markup=_giftgp_rarity_keyboard())
+            if gift_state.get("step") == "rarity_count":
+                try:
+                    amount = int(msg.text.strip())
+                    if amount < 1:
+                        raise ValueError
+                except ValueError:
+                    return await _safe_reply_text(msg, "❌ 1 နဲ့အထက် နံပါတ်တစ်ခု ပို့ပါ။")
+                rarity = gift_state.get("current_rarity")
+                current = sum(gift_state["distribution"].values())
+                if current + amount > gift_state["max_cards"]:
+                    return await _safe_reply_text(msg, f"❌ စုစုပေါင်း {gift_state['max_cards']} ကတ်ထက် မကျော်ရပါ။ ကျန်ခွင့်: {gift_state['max_cards']-current}")
+                gift_state["distribution"][rarity] = gift_state["distribution"].get(rarity, 0) + amount
+                gift_state["step"] = "rarities"
+                summary = "\n".join(f"• {get_rarity_display(k)} ×{v}" for k,v in gift_state["distribution"].items()) or "မရွေးရသေးပါ"
+                return await _safe_reply_text(msg, f"✅ ထည့်ပြီးပါပြီ။\n{summary}\n\nစုစုပေါင်း {sum(gift_state['distribution'].values())}/{gift_state['max_cards']}\nနောက်ထပ် Rarity ရွေးပါ သို့မဟုတ် Access နှိပ်ပါ။", reply_markup=_giftgp_rarity_keyboard())
+
+    if chat.type == "private" and user.id == ADMIN_ID and msg.text and msg.text.strip() == "/cancel":
+        context.user_data.pop("giftgp_wizard", None)
+        context.user_data.pop("eg_wizard", None)
+        return await _safe_reply_text(msg, "❌ Setup Cancel လုပ်ပြီးပါပြီ။")
+
     if (chat.type == "private" and user.id == ADMIN_ID
             and user.id in pending_guide_updates and msg.text and not msg.text.startswith("/")):
         guide_text = msg.text.strip()
@@ -7881,6 +8045,84 @@ async def kgreset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if query and query.data and query.from_user.id == ADMIN_ID:
+        data = query.data
+        if data == "eg_cancel":
+            context.user_data.pop("eg_wizard", None)
+            await query.answer("Cancelled")
+            return await query.edit_message_text("❌ Events setup Cancel လုပ်ပြီးပါပြီ။")
+        if data in ("eg_link_yes", "eg_link_no"):
+            state = context.user_data.get("eg_wizard")
+            if not state:
+                return await query.answer("Setup မရှိတော့ပါ။", show_alert=True)
+            await query.answer()
+            if data == "eg_link_yes":
+                state["step"] = "link"
+                return await query.edit_message_text("🔗 Public / Private GP သို့မဟုတ် Channel link ပို့ပေးပါ။")
+            state["link"] = None
+            state["step"] = "preview"
+            keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Access", callback_data="eg_access"), InlineKeyboardButton("Cancel", callback_data="eg_cancel")]])
+            return await query.edit_message_text("📣 <b>Events Preview</b>\n\n" + html.escape(state["text"]), parse_mode="HTML", reply_markup=keyboard)
+        if data == "eg_access":
+            state = context.user_data.get("eg_wizard")
+            if not state or state.get("step") != "preview":
+                return await query.answer("Events setup မရှိပါ။", show_alert=True)
+            await query.answer("Group စစ်ဆေးနေပါတယ်…")
+            async with db_pool.acquire() as conn:
+                rows = await conn.fetch("SELECT chat_id FROM groups ORDER BY chat_id")
+            valid = []
+            for row in rows:
+                gid = int(row["chat_id"])
+                try:
+                    target = await context.bot.get_chat(gid)
+                    me = await context.bot.get_me()
+                    member = await context.bot.get_chat_member(gid, me.id)
+                    if target.type in ("group", "supergroup") and member.status in ("member", "administrator", "creator"):
+                        valid.append(gid)
+                except Exception as exc:
+                    print(f"Events access check skipped {gid}: {type(exc).__name__}: {exc}")
+            draft = {"text": state["text"], "link": state.get("link"), "group_ids": valid, "created_at": int(time.time())}
+            async with db_pool.acquire() as conn:
+                await conn.execute("INSERT INTO settings(key,value) VALUES('events_active_draft',$1) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", json.dumps(draft, ensure_ascii=False))
+            context.user_data.pop("eg_wizard", None)
+            return await query.edit_message_text(f"✅ Access စစ်ဆေးပြီးပါပြီ။\nBot ရှိနေတဲ့ Group: {len(valid)} ခု\n\nပို့ချင်တဲ့အချိန် /sendeg ပို့ပါ။")
+        if data.startswith("ggp_r_"):
+            state = context.user_data.get("giftgp_wizard")
+            if not state or state.get("step") != "rarities":
+                return await query.answer("Gift setup မရှိပါ။", show_alert=True)
+            rarity = data[len("ggp_r_"):]
+            if rarity not in DROP_RARITY_WEIGHTS:
+                return await query.answer("Rarity မမှန်ပါ။", show_alert=True)
+            state["current_rarity"] = rarity
+            state["step"] = "rarity_count"
+            await query.answer()
+            return await query.edit_message_text(f"{get_rarity_display(rarity)} အတွက် ဘယ်နှစ်ကတ် ပေးမလဲ? နံပါတ်ပို့ပါ။\nကျန်ခွင့်: {state['max_cards']-sum(state['distribution'].values())}")
+        if data == "ggp_access":
+            state = context.user_data.get("giftgp_wizard")
+            if not state or state.get("step") != "rarities":
+                return await query.answer("Gift setup မရှိပါ။", show_alert=True)
+            distribution = state.get("distribution") or {}
+            total = sum(distribution.values())
+            if total != state.get("max_cards"):
+                return await query.answer(f"စုစုပေါင်း {state.get('max_cards')} ကတ် ပြည့်အောင် ရွေးပါ။ လက်ရှိ {total} ကတ်ပါ။", show_alert=True)
+            try:
+                me = await context.bot.get_me()
+                member = await context.bot.get_chat_member(state["chat_id"], me.id)
+                if member.status not in ("member", "administrator", "creator"):
+                    raise ValueError("Bot က အဲ့ဒီ Group ထဲမှာ မရှိပါ။")
+            except Exception as exc:
+                return await query.answer(f"Access မရပါ: {exc}", show_alert=True)
+            config = {"max_cards": state["max_cards"], "distribution": distribution, "title": state["title"]}
+            async with db_pool.acquire() as conn:
+                await conn.execute("INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value", f"giftgp_config:{state['chat_id']}", json.dumps(config, ensure_ascii=False))
+            context.user_data.pop("giftgp_wizard", None)
+            await query.answer("Gift Group Access အောင်မြင်ပါတယ်။")
+            summary = "\n".join(f"• {get_rarity_display(k)} ×{v}" for k,v in distribution.items())
+            return await query.edit_message_text(f"✅ Gift Group သတ်မှတ်ပြီးပါပြီ။\nGroup: {html.escape(state['title'])}\nMax: {total} cards\n{summary}")
+        if data == "ggp_cancel":
+            context.user_data.pop("giftgp_wizard", None)
+            await query.answer("Cancelled")
+            return await query.edit_message_text("❌ Gift Group setup Cancel လုပ်ပြီးပါပြီ။")
     if query and query.data and query.data.startswith("ncll_page_"):
         if not await _is_card_admin_user(query.from_user.id):
             return await query.answer("ဒီစာမျက်နှာကို Bot Admin နဲ့ Card Admin တွေပဲ ကြည့်နိုင်ပါတယ်။", show_alert=True)
@@ -9054,6 +9296,16 @@ async def group_added_log_handler(update: Update, context: ContextTypes.DEFAULT_
             print(f"Could not leave small group {chat.id}: {type(leave_error).__name__}: {leave_error}")
         return
 
+    try:
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO groups(chat_id,title,msg_count) VALUES($1,$2,0) "
+                "ON CONFLICT(chat_id) DO UPDATE SET title=EXCLUDED.title",
+                chat.id, chat.title or "Group"
+            )
+    except Exception as group_store_error:
+        print(f"Group registration on bot-add failed: {type(group_store_error).__name__}: {group_store_error}")
+
     local_tz = datetime.timezone(datetime.timedelta(hours=6, minutes=30))
     added_time = datetime.datetime.now(local_tz).strftime("%Y-%m-%d %H:%M:%S")
     group_name = html.escape(chat.title or "Unknown")
@@ -9426,6 +9678,10 @@ def main():
     app.add_handler(CommandHandler("pre", pre_cmd))
     app.add_handler(CommandHandler("gift", gift_cmd))
     app.add_handler(CommandHandler("giftgp", giftgp_cmd))
+    app.add_handler(CommandHandler("stgiftgp", stgiftgp_cmd))
+    app.add_handler(CommandHandler("newgiftgp", newgiftgp_cmd))
+    app.add_handler(CommandHandler("eg", eg_cmd))
+    app.add_handler(CommandHandler("sendeg", sendeg_cmd))
     app.add_handler(CommandHandler("kc", check_kc_cmd))
     app.add_handler(CommandHandler("kfc", kfc_cmd))
     app.add_handler(CommandHandler("fasthand", fasthand_cmd))
