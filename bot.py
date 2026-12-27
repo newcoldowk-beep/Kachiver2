@@ -1319,10 +1319,20 @@ def get_rarity_emoji(r):
 
 
 def get_rarity_emoji_html(r):
-    """Return the saved premium rarity emoji as HTML, or its normal fallback."""
+    """Return the command-scoped or global Premium Emoji for a rarity."""
     fallback = get_rarity_emoji(r)
-    emoji_id = _lookup_emoji_replacement(_RARITY_EMOJI_REPLACEMENTS, fallback)
-    return _custom_emoji_html(str(emoji_id), fallback) if emoji_id else fallback
+
+    # /change rules are scoped to the active command. KFC previously ignored
+    # its own saved rule here and only checked the global /rarity mapping.
+    command = _EMOJI_COMMAND.get()
+    command_mapping = _COMMAND_EMOJI_REPLACEMENTS.get(command, {}) if command else {}
+    emoji_id = _lookup_emoji_replacement(command_mapping, fallback)
+
+    # Global /rarity remains the fallback for every command, including KFC.
+    if not emoji_id:
+        emoji_id = _lookup_emoji_replacement(_RARITY_EMOJI_REPLACEMENTS, fallback)
+
+    return _render_emoji_replacement(emoji_id, fallback) if emoji_id else fallback
 
 
 def get_rarity_name(r):
@@ -2389,6 +2399,9 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None)
         )
         emoji_token = _EMOJI_COMMAND.set("d")
         try:
+            # Apply /d rules directly while the spawn scope is active. This
+            # avoids relying only on the Bot.send_photo/send_video wrapper.
+            caption = _apply_custom_emoji_replacements(caption)
             if card['type'] == 'photo':
                 msg = await context.bot.send_photo(
                     chat_id, card['file_id'], caption=caption, parse_mode='HTML'
@@ -2806,6 +2819,10 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # in case Telegram rejects a reply to a deleted/inaccessible source message.
     get_emoji_token = _EMOJI_COMMAND.set("g")
     try:
+        # Apply /g rules directly to both formatted and plain catch messages
+        # before sending, so the saved catch emoji is used in every fallback.
+        catch_text = _apply_custom_emoji_replacements(catch_text)
+        plain_catch_text = _apply_custom_emoji_replacements(plain_catch_text)
         for attempt in range(1, 5):
             use_html = attempt == 1
             use_reply = attempt <= 3
