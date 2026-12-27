@@ -1029,6 +1029,18 @@ async def _init_db_once():
             );
             CREATE INDEX IF NOT EXISTS idx_active_card_drops_chat_expiry
                 ON active_card_drops(chat_id, expires_at);
+            CREATE TABLE IF NOT EXISTS fast_hand_catches (
+                catch_id BIGSERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL,
+                chat_id BIGINT NOT NULL,
+                message_id BIGINT NOT NULL,
+                card_id TEXT,
+                catch_seconds DOUBLE PRECISION NOT NULL,
+                caught_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (chat_id, message_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_fast_hand_catches_user
+                ON fast_hand_catches(user_id, catch_seconds);
             CREATE TABLE IF NOT EXISTS card_add_activity (
                 activity_id BIGSERIAL PRIMARY KEY,
                 user_id BIGINT NOT NULL,
@@ -1331,8 +1343,9 @@ DROP_RARITY_WEIGHTS = {
 USER_CARD_MAX_PER_ID = None  # No per-card ownership cap
 
 
-async def get_weighted_random_card(conn):
-    """Pick an unlocked non-KNFT card using the shared drop probabilities."""
+async def get_weighted_random_card(conn, exclude_rarities=None):
+    """Pick an unlocked non-KNFT card using shared probabilities, with optional exclusions."""
+    excluded = set(exclude_rarities or ())
     rows = await conn.fetch(
         "SELECT card_id, name, type, file_id, rarity, collection, is_locked "
         "FROM cards WHERE is_locked = FALSE AND rarity <> 'KNFT' "
@@ -1344,7 +1357,10 @@ async def get_weighted_random_card(conn):
 
     cards_by_rarity = {}
     for card in rows:
-        cards_by_rarity.setdefault(card.get("rarity") or "Ten", []).append(card)
+        rarity = card.get("rarity") or "Ten"
+        if rarity in excluded:
+            continue
+        cards_by_rarity.setdefault(rarity, []).append(card)
 
     available = [rarity for rarity in DROP_RARITY_WEIGHTS if rarity in cards_by_rarity]
     if not available:
@@ -1907,7 +1923,7 @@ async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     parse_mode="HTML"
                 )
 
-            card = await get_weighted_random_card(conn)
+            card = await get_weighted_random_card(conn, exclude_rarities={"Beyond", "Kryora"})
             if not card:
                 return await _safe_reply_text(msg, 
                     "❌ No eligible cards available right now."
@@ -2690,6 +2706,17 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await conn.execute(
                     "UPDATE cards SET drop_catches = drop_catches + 1 WHERE card_id = $1",
                     drop['card_id']
+                )
+                # Record spawn-to-catch time for the /fasthand leaderboard.
+                # Spawn time is derived from the existing 180-second expiry window.
+                spawn_timestamp = float(drop.get('expires_at') or now) - 180.0
+                catch_seconds = max(0.01, min(180.0, now - spawn_timestamp))
+                await conn.execute(
+                    """INSERT INTO fast_hand_catches
+                       (user_id, chat_id, message_id, card_id, catch_seconds)
+                       VALUES ($1, $2, $3, $4, $5)
+                       ON CONFLICT (chat_id, message_id) DO NOTHING""",
+                    user.id, chat.id, int(drop['message_id']), drop['card_id'], catch_seconds
                 )
                 # Successful catch reward: add 50 Kachi to the user's balance.
                 await conn.execute(
@@ -5560,7 +5587,7 @@ async def render_kfc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, p
             clean_collection = re.sub(r"\s+\[", "[", clean_collection)
             card_name = html.escape(str(card.get('name') or 'Unknown'))
             card_id = html.escape(str(card.get('card_id')))
-            rarity_emoji = get_rarity_emoji(card.get('rarity'))
+            rarity_emoji = get_rarity_emoji_html(card.get('rarity'))
             owned = owned_counts.get(collection, 0)
             total = total_counts.get(collection, 0)
             lines.extend([
@@ -5624,6 +5651,41 @@ async def kfc_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     await register_user_group(user, update.effective_chat, context)
     await render_kfc_view(update, context, page=0, owner_id=user.id)
+
+
+@restricted_command
+async def fasthand_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show the ten users with the lowest average card catch time."""
+    msg = update.effective_message
+    if db_pool is None:
+        return await _safe_reply_text(msg, "⏳ Database ခဏမရနိုင်သေးပါ။ ခဏနေပြီး ပြန်ကြိုးစားပါ။")
+
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT f.user_id,
+                      COALESCE(NULLIF(MAX(u.name), ''), 'User') AS display_name,
+                      MIN(f.catch_seconds)::DOUBLE PRECISION AS best_seconds
+               FROM fast_hand_catches f
+               LEFT JOIN users u ON u.user_id = f.user_id
+               GROUP BY f.user_id
+               ORDER BY MIN(f.catch_seconds) ASC, f.user_id ASC
+               LIMIT 10"""
+        )
+
+    if not rows:
+        return await _safe_reply_text(
+            msg,
+            "⚡ <b>Fast Hand Top 10</b>\n\nNo catch records yet. New catches will be ranked here.",
+            parse_mode="HTML"
+        )
+
+    lines = ["⚡ <b>Fast Hand Top 10</b>", "<i>Ranked by each user's fastest single catch.</i>", ""]
+    for rank, row in enumerate(rows, 1):
+        name = get_mention(int(row['user_id']), str(row['display_name'] or 'User'))
+        best_time = float(row['best_seconds'] or 0)
+        lines.append(f"<b>#{rank}</b> {name} — <b>{best_time:.2f}s</b>")
+
+    return await _safe_reply_text(msg, "\n".join(lines), parse_mode="HTML")
 
 
 @restricted_command
@@ -9295,6 +9357,7 @@ def main():
     app.add_handler(CommandHandler("giftgp", giftgp_cmd))
     app.add_handler(CommandHandler("kc", check_kc_cmd))
     app.add_handler(CommandHandler("kfc", kfc_cmd))
+    app.add_handler(CommandHandler("fasthand", fasthand_cmd))
     app.add_handler(CommandHandler("kprofile", kprofile_cmd))
     app.add_handler(CommandHandler("khmode", khmode_cmd))
     app.add_handler(CommandHandler("resethmode", resethmode_cmd))
@@ -9385,7 +9448,7 @@ def main():
         # /kc's Next/Back buttons are callback queries, not /kc commands.
         # Restore the /kc emoji scope so command-specific premium emoji rules
         # remain active on every page instead of reverting to the old glyph.
-        emoji_scope = "kc" if prefix == "kcpage" else None
+        emoji_scope = "kc" if prefix == "kcpage" else ("kfc" if prefix == "kfcpage" else None)
         emoji_token = _EMOJI_COMMAND.set(emoji_scope) if emoji_scope else None
         try:
             return await callback_handler(update, context)
