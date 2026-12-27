@@ -1826,7 +1826,21 @@ async def giftgp_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as exc:
         return await _safe_reply_text(msg, f"❌ {html.escape(str(exc))}", parse_mode="HTML")
     context.user_data["giftgp_wizard"] = {"chat_id": target_chat.id, "title": target_chat.title or "Group", "step": "limit", "distribution": {}}
-    await _safe_reply_text(msg, f"🎁 Gift Group: <b>{html.escape(target_chat.title or str(target_chat.id))}</b>\nID: <code>{target_chat.id}</code>\n\nUser တစ်ယောက် အများဆုံး ကတ်ဘယ်နှစ်ကတ် ရယူခွင့်ပေးမလဲ? နံပါတ်ပို့ပါ။\n\nCancel: /cancel", parse_mode="HTML")
+    prompt = await _safe_reply_text(msg, f"🎁 Gift Group: <b>{html.escape(target_chat.title or str(target_chat.id))}</b>\nID: <code>{target_chat.id}</code>\n\nUser တစ်ယောက် အများဆုံး ကတ်ဘယ်နှစ်ကတ် ရယူခွင့်ပေးမလဲ? ဒီစာကို Reply ပြန်ပြီး နံပါတ်ပို့ပါ။\n\nCancel: /cancel", parse_mode="HTML")
+    context.user_data["giftgp_wizard"]["prompt_message_id"] = prompt.message_id
+
+
+async def cancel_setup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, msg = update.effective_user, update.effective_message
+    if not user or user.id != ADMIN_ID:
+        return await _safe_reply_text(msg, "❌ Admin only.")
+    cancelled = False
+    for key in ("giftgp_wizard", "eg_wizard"):
+        if context.user_data.pop(key, None) is not None:
+            cancelled = True
+    if not cancelled:
+        return await _safe_reply_text(msg, "ℹ️ Cancel လုပ်ရန် Setup မရှိပါ။")
+    return await _safe_reply_text(msg, "❌ Setup Cancel လုပ်ပြီးပါပြီ။")
 
 
 async def stgiftgp_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1867,7 +1881,9 @@ async def eg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user or user.id != ADMIN_ID:
         return await _safe_reply_text(msg, "❌ Admin only.")
     context.user_data["eg_wizard"] = {"step": "text"}
-    return await _safe_reply_text(msg, "📣 Events အတွက် ပို့ချင်တဲ့ စာသားကို ပို့ပေးပါ။")
+    prompt = await _safe_reply_text(msg, "📣 Events အတွက် ပို့ချင်တဲ့ စာသားကို ဒီစာကို Reply ပြန်ပြီး ပို့ပေးပါ။")
+    context.user_data["eg_wizard"]["prompt_message_id"] = prompt.message_id
+    return prompt
 
 
 async def sendeg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3249,6 +3265,11 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 <b>🎴 Card / Group Admin Commands</b>
 /giftgp [group link] — Create group gift
+/stgiftgp [group ID/link] — Stop a group's gift
+/newgiftgp [group ID/link] — Reset a group's gift claims
+/eg — Create an Events message for bot groups
+/sendeg — Send the approved Events message to checked groups
+/cancel — Cancel an active Events / GiftGP setup
 /edit [card ID ...] — Edit card rarity
 /rngift — Random group gift
 /knft — KNFT tools
@@ -5760,8 +5781,8 @@ async def render_kfc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, p
 
     mention = get_mention(target_id, display_name)
     title = f"🎨 Character Collector' {mention}"
-    # Keep the gallery header clean; selected rarity mode is reflected by the cards shown.
-    lines = [f"{title}\n🌍 Global Harem page ({page + 1}/{total_pages})"]
+    # Keep the page indicator directly below the title, with one blank line before the first card.
+    lines = [title, f"🌍 Global Harem page ({page + 1}/{total_pages})", ""]
 
     if not current_cards:
         lines.append("<i>No cards found.</i>")
@@ -5810,10 +5831,12 @@ async def render_kfc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, p
     query = update_or_query
     try:
         if active_card and active_card.get('type') in ('photo', 'video') and active_card.get('file_id'):
+            caption_kwargs = {"parse_mode": "HTML"}
+            prepared_caption = _prepare_outgoing_text(full_text, caption_kwargs)
             return await query.edit_message_media(
-                media=InputMediaPhoto(media=active_card['file_id'], caption=full_text, parse_mode="HTML")
+                media=InputMediaPhoto(media=active_card['file_id'], caption=prepared_caption, parse_mode="HTML")
                 if active_card['type'] == 'photo'
-                else InputMediaVideo(media=active_card['file_id'], caption=full_text, parse_mode="HTML"),
+                else InputMediaVideo(media=active_card['file_id'], caption=prepared_caption, parse_mode="HTML"),
                 reply_markup=markup
             )
         return await query.edit_message_text(text=full_text, parse_mode="HTML", reply_markup=markup)
@@ -7144,13 +7167,17 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if chat.type == "private" and user.id == ADMIN_ID and msg.text and not msg.text.startswith("/"):
         eg_state = context.user_data.get("eg_wizard")
         if eg_state:
+            if msg.reply_to_message is None or msg.reply_to_message.message_id != eg_state.get("prompt_message_id"):
+                return await _safe_reply_text(msg, "ℹ️ Bot တောင်းထားတဲ့ စာကို Reply ပြန်ပြီးမှ ပို့ပေးပါ။")
             if eg_state.get("step") == "text":
                 eg_state["text"] = msg.text.strip()
                 if not eg_state["text"]:
                     return await _safe_reply_text(msg, "စာသားအလွတ် မဖြစ်ရပါ။ Events စာသားကို ပြန်ပို့ပါ။")
                 eg_state["step"] = "link_choice"
                 keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("ထည့်မယ်", callback_data="eg_link_yes"), InlineKeyboardButton("မထည့်ဘူး", callback_data="eg_link_no")], [InlineKeyboardButton("Cancel", callback_data="eg_cancel")]])
-                return await _safe_reply_text(msg, "🔗 GP link / Channel link ထည့်မလား?", reply_markup=keyboard)
+                prompt = await _safe_reply_text(msg, "🔗 GP link / Channel link ထည့်မလား?", reply_markup=keyboard)
+                eg_state["prompt_message_id"] = prompt.message_id
+                return prompt
             if eg_state.get("step") == "link":
                 link = msg.text.strip()
                 if not re.match(r"https?://t\.me/", link, re.I):
@@ -7158,9 +7185,13 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 eg_state["link"] = link
                 eg_state["step"] = "preview"
                 keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔗 Join / View", url=link)], [InlineKeyboardButton("Access", callback_data="eg_access"), InlineKeyboardButton("Cancel", callback_data="eg_cancel")]])
-                return await _safe_reply_text(msg, "📣 <b>Events Preview</b>\n\n" + html.escape(eg_state["text"]), parse_mode="HTML", reply_markup=keyboard, disable_web_page_preview=True)
+                prompt = await _safe_reply_text(msg, "📣 <b>Events Preview</b>\n\n" + html.escape(eg_state["text"]), parse_mode="HTML", reply_markup=keyboard, disable_web_page_preview=True)
+                eg_state["prompt_message_id"] = prompt.message_id
+                return prompt
         gift_state = context.user_data.get("giftgp_wizard")
         if gift_state:
+            if msg.reply_to_message is None or msg.reply_to_message.message_id != gift_state.get("prompt_message_id"):
+                return await _safe_reply_text(msg, "ℹ️ Bot တောင်းထားတဲ့ စာကို Reply ပြန်ပြီးမှ နံပါတ်ပို့ပေးပါ။")
             if gift_state.get("step") == "limit":
                 try:
                     limit = int(msg.text.strip())
@@ -7170,7 +7201,9 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     return await _safe_reply_text(msg, "❌ 1 မှ 30 အတွင်း နံပါတ်တစ်ခု ပို့ပါ။")
                 gift_state["max_cards"] = limit
                 gift_state["step"] = "rarities"
-                return await _safe_reply_text(msg, f"အများဆုံး {limit} ကတ်အတွက် Rarity တစ်ခုချင်းစီကို ရွေးပြီး ပေးမယ့်အရေအတွက် ထည့်ပါ။\nရွေးထားပြီး: 0/{limit}", reply_markup=_giftgp_rarity_keyboard())
+                prompt = await _safe_reply_text(msg, f"အများဆုံး {limit} ကတ်အတွက် Rarity တစ်ခုချင်းစီကို ရွေးပြီး ပေးမယ့်အရေအတွက် ထည့်ပါ။\nရွေးထားပြီး: 0/{limit}", reply_markup=_giftgp_rarity_keyboard())
+                gift_state["prompt_message_id"] = prompt.message_id
+                return prompt
             if gift_state.get("step") == "rarity_count":
                 try:
                     amount = int(msg.text.strip())
@@ -7185,7 +7218,9 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 gift_state["distribution"][rarity] = gift_state["distribution"].get(rarity, 0) + amount
                 gift_state["step"] = "rarities"
                 summary = "\n".join(f"• {get_rarity_display(k)} ×{v}" for k,v in gift_state["distribution"].items()) or "မရွေးရသေးပါ"
-                return await _safe_reply_text(msg, f"✅ ထည့်ပြီးပါပြီ။\n{summary}\n\nစုစုပေါင်း {sum(gift_state['distribution'].values())}/{gift_state['max_cards']}\nနောက်ထပ် Rarity ရွေးပါ သို့မဟုတ် Access နှိပ်ပါ။", reply_markup=_giftgp_rarity_keyboard())
+                prompt = await _safe_reply_text(msg, f"✅ ထည့်ပြီးပါပြီ။\n{summary}\n\nစုစုပေါင်း {sum(gift_state['distribution'].values())}/{gift_state['max_cards']}\nနောက်ထပ် Rarity ရွေးပါ သို့မဟုတ် Access နှိပ်ပါ။", reply_markup=_giftgp_rarity_keyboard())
+                gift_state["prompt_message_id"] = prompt.message_id
+                return prompt
 
     if chat.type == "private" and user.id == ADMIN_ID and msg.text and msg.text.strip() == "/cancel":
         context.user_data.pop("giftgp_wizard", None)
@@ -8058,7 +8093,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer()
             if data == "eg_link_yes":
                 state["step"] = "link"
-                return await query.edit_message_text("🔗 Public / Private GP သို့မဟုတ် Channel link ပို့ပေးပါ။")
+                state["prompt_message_id"] = query.message.message_id
+                return await query.edit_message_text("🔗 Public / Private GP သို့မဟုတ် Channel link ကို ဒီစာကို Reply ပြန်ပြီး ပို့ပေးပါ။")
             state["link"] = None
             state["step"] = "preview"
             keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Access", callback_data="eg_access"), InlineKeyboardButton("Cancel", callback_data="eg_cancel")]])
@@ -8095,8 +8131,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return await query.answer("Rarity မမှန်ပါ။", show_alert=True)
             state["current_rarity"] = rarity
             state["step"] = "rarity_count"
+            state["prompt_message_id"] = query.message.message_id
             await query.answer()
-            return await query.edit_message_text(f"{get_rarity_display(rarity)} အတွက် ဘယ်နှစ်ကတ် ပေးမလဲ? နံပါတ်ပို့ပါ။\nကျန်ခွင့်: {state['max_cards']-sum(state['distribution'].values())}")
+            return await query.edit_message_text(f"{get_rarity_display(rarity)} အတွက် ဘယ်နှစ်ကတ် ပေးမလဲ? ဒီစာကို Reply ပြန်ပြီး နံပါတ်ပို့ပါ။\nကျန်ခွင့်: {state['max_cards']-sum(state['distribution'].values())}")
         if data == "ggp_access":
             state = context.user_data.get("giftgp_wizard")
             if not state or state.get("step") != "rarities":
@@ -9680,6 +9717,7 @@ def main():
     app.add_handler(CommandHandler("giftgp", giftgp_cmd))
     app.add_handler(CommandHandler("stgiftgp", stgiftgp_cmd))
     app.add_handler(CommandHandler("newgiftgp", newgiftgp_cmd))
+    app.add_handler(CommandHandler("cancel", cancel_setup_cmd))
     app.add_handler(CommandHandler("eg", eg_cmd))
     app.add_handler(CommandHandler("sendeg", sendeg_cmd))
     app.add_handler(CommandHandler("kc", check_kc_cmd))
@@ -9770,12 +9808,12 @@ def main():
     async def scoped_callback(update, context):
         data = (update.callback_query.data or "").lower()
         prefix = data.split("_", 1)[0]
-        scope = {"kslot": "slot", "kdic": "dic", "kboom": "boom"}.get(prefix, prefix)
+        scope = {"kslot": "slot", "kdic": "dic", "kboom": "boom", "kcpage": "kc", "kfcpage": "kfc"}.get(prefix, prefix)
         inline_token = _INLINE_SCOPE.set(scope)
         # /kc's Next/Back buttons are callback queries, not /kc commands.
         # Restore the /kc emoji scope so command-specific premium emoji rules
         # remain active on every page instead of reverting to the old glyph.
-        emoji_scope = "kc" if prefix == "kcpage" else ("kfc" if prefix == "kfcpage" else None)
+        emoji_scope = scope if prefix in ("kcpage", "kfcpage") else None
         emoji_token = _EMOJI_COMMAND.set(emoji_scope) if emoji_scope else None
         try:
             return await callback_handler(update, context)
