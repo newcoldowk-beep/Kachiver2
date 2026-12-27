@@ -1364,6 +1364,11 @@ async def add_user_card_with_limit(conn, user_id, card_id, amount=1):
         ON CONFLICT (user_id, card_id) DO UPDATE
         SET amount = user_cards.amount + EXCLUDED.amount
     """, user_id, card_id, amount)
+    # Keep the most recently received card as the active card shown by /kc and /kfc.
+    await conn.execute(
+        "UPDATE users SET selected_card_id = $1 WHERE user_id = $2",
+        str(card_id), user_id
+    )
     return True
 
 
@@ -5470,20 +5475,36 @@ async def check_kc_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await render_kc_view(update, context, page=0, owner_id=user.id)
 
 async def render_kfc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, page: int = 0, owner_id: int = None):
-    """Render the separate five-card-per-page KFC gallery."""
+    """Render the five-card KFC gallery using the same active-card behavior as /kc."""
     user = update_or_query.effective_user if isinstance(update_or_query, Update) else update_or_query.from_user
     target_id = owner_id if owner_id is not None else user.id
 
     async with db_pool.acquire() as conn:
-        user_row = await conn.fetchrow("SELECT name FROM users WHERE user_id = $1", target_id)
-        display_name = user_row['name'] if user_row and user_row['name'] else user.first_name
-        cards = await conn.fetch(
-            "SELECT c.card_id, c.name, c.rarity, c.collection, uc.amount "
-            "FROM user_cards uc JOIN cards c ON c.card_id = uc.card_id "
-            "WHERE uc.user_id = $1 AND uc.amount > 0 "
-            "ORDER BY COALESCE(NULLIF(TRIM(c.collection), ''), 'N/A') ASC, c.card_id ASC",
+        user_row = await conn.fetchrow(
+            "SELECT name, kc_rarity_mode, selected_card_id FROM users WHERE user_id = $1",
             target_id
         )
+        display_name = user_row['name'] if user_row and user_row['name'] else user.first_name
+        rarity_mode = user_row['kc_rarity_mode'] if user_row else None
+        selected_card_id = str(user_row['selected_card_id']) if user_row and user_row['selected_card_id'] else None
+
+        if rarity_mode:
+            cards = await conn.fetch(
+                "SELECT c.card_id, c.name, c.type, c.file_id, c.rarity, c.collection, uc.amount "
+                "FROM user_cards uc JOIN cards c ON c.card_id = uc.card_id "
+                "WHERE uc.user_id = $1 AND uc.amount > 0 AND c.rarity = $2 "
+                "ORDER BY COALESCE(NULLIF(TRIM(c.collection), ''), 'N/A') ASC, c.card_id ASC",
+                target_id, rarity_mode
+            )
+        else:
+            cards = await conn.fetch(
+                "SELECT c.card_id, c.name, c.type, c.file_id, c.rarity, c.collection, uc.amount "
+                "FROM user_cards uc JOIN cards c ON c.card_id = uc.card_id "
+                "WHERE uc.user_id = $1 AND uc.amount > 0 "
+                "ORDER BY COALESCE(NULLIF(TRIM(c.collection), ''), 'N/A') ASC, c.card_id ASC",
+                target_id
+            )
+
         owned_rows = await conn.fetch(
             "SELECT COALESCE(NULLIF(TRIM(c.collection), ''), 'N/A') AS collection, "
             "COUNT(DISTINCT c.card_id) AS total FROM user_cards uc "
@@ -5499,6 +5520,15 @@ async def render_kfc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, p
         all_owned_total = await conn.fetchval(
             "SELECT COALESCE(SUM(amount), 0) FROM user_cards WHERE user_id = $1", target_id
         )
+        favorite_card = await conn.fetchrow(
+            "SELECT c.card_id, c.name, c.type, c.file_id, c.rarity, c.collection "
+            "FROM user_favorite_cards f JOIN cards c ON c.card_id = f.card_id "
+            "JOIN user_cards uc ON uc.user_id = f.user_id AND uc.card_id = f.card_id "
+            "WHERE f.user_id = $1 AND uc.amount > 0",
+            target_id
+        )
+        if not favorite_card:
+            await conn.execute("DELETE FROM user_favorite_cards WHERE user_id = $1", target_id)
 
     owned_counts = {r['collection']: int(r['total']) for r in owned_rows}
     total_counts = {r['collection']: int(r['total']) for r in total_rows}
@@ -5508,11 +5538,21 @@ async def render_kfc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, p
     page = max(0, min(page, total_pages - 1))
     current_cards = cards[page * per_page:(page + 1) * per_page]
 
+    # Favorite card takes priority; otherwise show the most recently received card,
+    # falling back to the last available owned card if the saved selection is stale.
+    active_card = favorite_card
+    if not active_card and selected_card_id:
+        active_card = next((c for c in cards if str(c['card_id']) == selected_card_id), None)
+    if not active_card and cards:
+        active_card = cards[-1]
+
     mention = get_mention(target_id, display_name)
-    lines = [f"{mention} K𝚏ᴄ 𝐆𝐚𝐥𝐥𝐞𝐫ʏ ᴘᴀɢᴇ:({page + 1}/{total_pages})",
-             "-------------------🐌-------------------"]
+    title = f"🎨 Character Collector' {mention}"
+    mode_label = f"\n🎯 Rarity Mode: {html.escape(get_rarity_display(rarity_mode))}" if rarity_mode else ""
+    lines = [f"{title}\n🌍 Global Harem page ({page + 1}/{total_pages}){mode_label}", "", "🍀 Collection"]
+
     if not current_cards:
-        lines.append("No cards found.")
+        lines.append("<i>No cards found.</i>")
     else:
         for card in current_cards:
             collection = (str(card.get('collection') or 'N/A').strip() or 'N/A')
@@ -5524,10 +5564,12 @@ async def render_kfc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, p
             owned = owned_counts.get(collection, 0)
             total = total_counts.get(collection, 0)
             lines.extend([
-                f"🌞Cʜᴀʀᴀᴄᴛᴇʀ,{card_name}",
-                f"    ☔ ɪᴅ,{card_id} ❄ Rᴀʀɪᴛʏ,{rarity_emoji}",
-                f"🎩 ᴄᴏʟʟᴇᴄᴛɪᴏɴ,{html.escape(clean_collection)}({owned}/{total})",
-                "-------------------🐌-------------------"
+                f"🌞 Character, <b>{card_name}</b>",
+                f"☔ ID, <code>{card_id}</code>  ❄ Rarity, {rarity_emoji}",
+                f"🎩 Collection, <b>{html.escape(clean_collection)}</b> ({owned}/{total})",
+                "",
+                "-------------------🐌-------------------",
+                ""
             ])
 
     keyboard_rows = []
@@ -5542,11 +5584,38 @@ async def render_kfc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, p
         InlineKeyboardButton("🍓Harem", switch_inline_query_current_chat=f"harem.{target_id}", style="success")
     ])
     markup = InlineKeyboardMarkup(keyboard_rows)
-    full_text = "\n".join(lines)
+    full_text = "\n".join(lines).rstrip()
 
     if isinstance(update_or_query, Update):
-        return await _safe_reply_text(update_or_query.effective_message, full_text, parse_mode="HTML", reply_markup=markup)
-    return await update_or_query.edit_message_text(text=full_text, parse_mode="HTML", reply_markup=markup)
+        message = update_or_query.effective_message
+        try:
+            if active_card and active_card.get('type') == 'photo' and active_card.get('file_id'):
+                return await _safe_reply_photo(message, photo=active_card['file_id'], caption=full_text, parse_mode="HTML", reply_markup=markup)
+            if active_card and active_card.get('type') == 'video' and active_card.get('file_id'):
+                return await _safe_reply_video(message, video=active_card['file_id'], caption=full_text, parse_mode="HTML", reply_markup=markup)
+        except Exception as media_error:
+            print(f"/kfc active-card media send failed: {type(media_error).__name__}: {media_error}")
+        return await _safe_reply_text(message, full_text, parse_mode="HTML", reply_markup=markup)
+
+    query = update_or_query
+    try:
+        if active_card and active_card.get('type') in ('photo', 'video') and active_card.get('file_id'):
+            return await query.edit_message_media(
+                media=InputMediaPhoto(media=active_card['file_id'], caption=full_text, parse_mode="HTML")
+                if active_card['type'] == 'photo'
+                else InputMediaVideo(media=active_card['file_id'], caption=full_text, parse_mode="HTML"),
+                reply_markup=markup
+            )
+        return await query.edit_message_text(text=full_text, parse_mode="HTML", reply_markup=markup)
+    except Exception:
+        try:
+            return await query.edit_message_caption(caption=full_text, parse_mode="HTML", reply_markup=markup)
+        except Exception:
+            try:
+                return await query.edit_message_text(text=full_text, parse_mode="HTML", reply_markup=markup)
+            except Exception as edit_error:
+                print(f"/kfc gallery update failed: {type(edit_error).__name__}: {edit_error}")
+                return None
 
 
 @restricted_command
