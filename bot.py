@@ -689,7 +689,7 @@ _INLINE_SCOPE = contextvars.ContextVar("inline_emoji_scope", default=None)
 # Commands reserved for the single main bot admin. Unauthorized users are
 # stopped silently before their command handler can send any reply.
 ADMIN_ONLY_COMMANDS = {
-    "/giftgp", "/stgiftgp", "/newgiftgp", "/eg", "/sendeg", "/addadmin", "/unadmin", "/spw",
+    "/giftgp", "/stgiftgp", "/newgiftgp", "/eg", "/sendeg", "/addadmin", "/unadmin", "/spw", "/pp",
     "/admin", "/kcreset", "/mute", "/ban", "/nban",
     "/nunban", "/nmute", "/numute", "/umute", "/unban", "/check",
     "/code", "/kac", "/send", "/seelock", "/glist", "/stats",
@@ -1108,6 +1108,19 @@ async def _init_db_once():
                 user_id BIGINT PRIMARY KEY,
                 card_id TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS popular_profiles (
+                user_id BIGINT PRIMARY KEY,
+                registered_by BIGINT NOT NULL,
+                registered_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            CREATE TABLE IF NOT EXISTS popular_votes (
+                vote_id BIGSERIAL PRIMARY KEY,
+                voter_id BIGINT NOT NULL,
+                target_id BIGINT NOT NULL,
+                voted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            CREATE INDEX IF NOT EXISTS idx_popular_votes_target ON popular_votes(target_id);
+            CREATE INDEX IF NOT EXISTS idx_popular_votes_voter ON popular_votes(voter_id);
             CREATE TABLE IF NOT EXISTS user_favorite_words (
                 user_id BIGINT PRIMARY KEY,
                 trigger_word TEXT NOT NULL,
@@ -1488,7 +1501,7 @@ async def spam_command_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Only Kachi's registered commands are subject to Force Join.
     # Ignore commands intended for other bots and unknown Telegram commands.
     kachi_commands = {
-        "/start", "/guide", "/pre", "/gift", "/giftgp", "/kc", "/kprofile",
+        "/start", "/guide", "/pre", "/gift", "/giftgp", "/kc", "/kprofile", "/popular", "/toppopular",
         "/khmode", "/resethmode", "/mm", "/kname", "/kachi", "/myre",
         "/kslot", "/kdic", "/kbet", "/ksell",
         "/edit", "/kfav", "/kgift", "/rngift", "/card", "/collection",
@@ -5845,9 +5858,9 @@ async def render_kfc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, p
             owned = owned_counts.get(collection, 0)
             total = total_counts.get(collection, 0)
             lines.extend([
-                f"🌞 Character, <b>{card_name}</b>",
-                f"☔ ID, <code>{card_id}</code>  ❄ Rarity, {rarity_emoji}",
-                f"🎩 Collection, <b>{html.escape(clean_collection)}</b> ({owned}/{total})",
+                f"🌞 <b>{card_name}</b>",
+                f"☔ <code>{card_id}</code>  {rarity_emoji}",
+                f"🎩 <b>{html.escape(clean_collection)}</b> ({owned}/{total})",
                 ""
             ])
 
@@ -5897,6 +5910,204 @@ async def render_kfc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, p
             except Exception as edit_error:
                 print(f"/kfc gallery update failed: {type(edit_error).__name__}: {edit_error}")
                 return None
+
+
+async def _popular_profile_data(target_id: int):
+    async with db_pool.acquire() as conn:
+        profile = await conn.fetchrow(
+            "SELECT u.name, u.username, p.user_id FROM popular_profiles p "
+            "LEFT JOIN users u ON u.user_id = p.user_id WHERE p.user_id = $1",
+            target_id
+        )
+        if not profile:
+            return None
+        total_cards = int(await conn.fetchval(
+            "SELECT COALESCE(SUM(amount), 0) FROM user_cards WHERE user_id = $1 AND amount > 0",
+            target_id
+        ) or 0)
+        rank = await conn.fetchval(
+            """WITH totals AS (
+                   SELECT user_id, SUM(amount)::BIGINT AS total
+                   FROM user_cards WHERE amount > 0 GROUP BY user_id
+               )
+               SELECT 1 + COUNT(*) FROM totals WHERE total > $1""",
+            total_cards
+        )
+        rarity_rows = await conn.fetch(
+            """SELECT c.rarity, SUM(uc.amount)::BIGINT AS total
+               FROM user_cards uc JOIN cards c ON c.card_id = uc.card_id
+               WHERE uc.user_id = $1 AND uc.amount > 0
+               GROUP BY c.rarity ORDER BY SUM(uc.amount) DESC, c.rarity ASC""",
+            target_id
+        )
+        favorite = await conn.fetchrow(
+            """SELECT c.card_id, c.name FROM user_favorite_cards f
+               JOIN cards c ON c.card_id = f.card_id
+               JOIN user_cards uc ON uc.user_id = f.user_id AND uc.card_id = f.card_id
+               WHERE f.user_id = $1 AND uc.amount > 0""",
+            target_id
+        )
+        votes = int(await conn.fetchval(
+            "SELECT COUNT(*) FROM popular_votes WHERE target_id = $1", target_id
+        ) or 0)
+    return profile, total_cards, int(rank or 1), rarity_rows, favorite, votes
+
+
+async def render_popular_profile(update_or_query, context: ContextTypes.DEFAULT_TYPE, target_id: int):
+    data = await _popular_profile_data(target_id)
+    if not data:
+        text = "❌ ဒီ User ကို Popular စာရင်းထဲ မထည့်ရသေးပါ။"
+        if isinstance(update_or_query, Update):
+            return await _safe_reply_text(update_or_query.effective_message, text)
+        try:
+            return await update_or_query.edit_message_text(text)
+        except Exception:
+            return None
+
+    profile, total_cards, rank, rarity_rows, favorite, votes = data
+    display_name = str(profile['name'] or 'User')
+    mention = get_mention(target_id, display_name)
+    lines = [
+        f"🌟 <b>Popular Profile</b>",
+        f"👤 {mention}",
+        f"🌍 Global Rank: <b>#{rank}</b>",
+        f"🎴 Harem Total: <b>{total_cards:,}</b>",
+        "",
+        "❄ <b>Rarity Collection</b>"
+    ]
+    if rarity_rows:
+        for row in rarity_rows:
+            rarity = row['rarity']
+            lines.append(f"{get_rarity_emoji_html(rarity)} {html.escape(get_rarity_name(rarity))}: <b>{int(row['total']):,}</b>")
+    else:
+        lines.append("No cards yet.")
+    if favorite:
+        fav_name = html.escape(str(favorite['name'] or 'Unknown'))
+        fav_id = html.escape(str(favorite['card_id']))
+        fav_text = f"{fav_name} (<code>{fav_id}</code>)"
+    else:
+        fav_text = "Not selected"
+    lines.extend(["", f"💖 Fav Card: {fav_text}", f"❤️ Popular Vote: <b>{votes:,}</b>", "🩸 Vote Cost: 50 Kachi"])
+    body = "\n".join(lines)
+    markup = InlineKeyboardMarkup([[
+        InlineKeyboardButton("Vote", callback_data=f"popularvote_{target_id}", style="primary")
+    ]])
+
+    if isinstance(update_or_query, Update):
+        msg = update_or_query.effective_message
+        try:
+            photos = await context.bot.get_user_profile_photos(target_id, limit=1)
+            if photos and photos.photos:
+                photo_id = photos.photos[0][-1].file_id
+                return await _safe_reply_photo(msg, photo=photo_id, caption=body, parse_mode="HTML", reply_markup=markup)
+        except Exception as photo_error:
+            print(f"Popular profile photo unavailable for {target_id}: {type(photo_error).__name__}: {photo_error}")
+        return await _safe_reply_text(msg, body, parse_mode="HTML", reply_markup=markup)
+
+    query = update_or_query
+    try:
+        if query.message and query.message.photo:
+            return await query.edit_message_caption(caption=body, parse_mode="HTML", reply_markup=markup)
+        return await query.edit_message_text(body, parse_mode="HTML", reply_markup=markup)
+    except Exception as edit_error:
+        print(f"Popular profile update failed: {type(edit_error).__name__}: {edit_error}")
+        return None
+
+
+@restricted_command
+async def pp_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if update.effective_user.id != ADMIN_ID:
+        return
+    if len(context.args) != 1 or not context.args[0].isdigit():
+        return await _safe_reply_text(msg, "အသုံးပြုပုံ: /pp [user_id]")
+    target_id = int(context.args[0])
+    if target_id <= 0:
+        return await _safe_reply_text(msg, "❌ User ID မမှန်ပါ။")
+    target_name = "User"
+    target_username = None
+    try:
+        target_chat = await context.bot.get_chat(target_id)
+        target_name = target_chat.full_name or target_chat.first_name or "User"
+        target_username = target_chat.username
+    except Exception:
+        pass
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO users(user_id, name, username) VALUES($1, $2, $3) "
+            "ON CONFLICT(user_id) DO UPDATE SET "
+            "name=CASE WHEN users.name IS NULL OR users.name='' OR users.name='User' THEN EXCLUDED.name ELSE users.name END, "
+            "username=COALESCE(EXCLUDED.username, users.username)",
+            target_id, target_name, target_username
+        )
+        result = await conn.execute(
+            "INSERT INTO popular_profiles(user_id, registered_by) VALUES($1, $2) ON CONFLICT(user_id) DO NOTHING",
+            target_id, update.effective_user.id
+        )
+    if result.endswith("0"):
+        return await _safe_reply_text(msg, f"ℹ️ <code>{target_id}</code> က Popular စာရင်းထဲ ရှိပြီးသားပါ။", parse_mode="HTML")
+    return await _safe_reply_text(msg, f"✅ {get_mention(target_id, target_name)} ကို Popular စာရင်းထဲ ထည့်ပြီးပါပြီ။", parse_mode="HTML")
+
+
+@restricted_command
+async def popular_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO users(user_id, name, username) VALUES($1, $2, $3) "
+            "ON CONFLICT(user_id) DO UPDATE SET name=EXCLUDED.name, username=EXCLUDED.username",
+            user.id, user.full_name or user.first_name or "User", user.username
+        )
+    return await render_popular_profile(update, context, user.id)
+
+
+async def render_toppopular_page(update_or_query, context: ContextTypes.DEFAULT_TYPE, page: int = 0):
+    # Show only the five highest-voted users, one user per screen.
+    # Next/Back changes the selected rank (1 through 5), not a five-user page.
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT p.user_id, COALESCE(NULLIF(u.name, ''), 'User') AS name,
+                      COUNT(v.vote_id)::BIGINT AS votes
+               FROM popular_profiles p
+               LEFT JOIN users u ON u.user_id = p.user_id
+               LEFT JOIN popular_votes v ON v.target_id = p.user_id
+               GROUP BY p.user_id, u.name, p.registered_at
+               ORDER BY votes DESC, p.registered_at ASC, p.user_id ASC
+               LIMIT 5"""
+        )
+
+    total = len(rows)
+    if total:
+        page = max(0, min(int(page), total - 1))
+        row = rows[page]
+        lines = [
+            f"🏆 <b>Top Popular</b> ({page + 1}/{total})",
+            "",
+            f"<b>#{page + 1}</b> {get_mention(int(row['user_id']), str(row['name']))}",
+            f"❤️ Popular Vote: <b>{int(row['votes']):,}</b>"
+        ]
+    else:
+        page = 0
+        lines = ["🏆 <b>Top Popular</b>", "", "Popular စာရင်း မရှိသေးပါ။"]
+
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("◀️ Back", callback_data=f"toppop_page_{page - 1}", style="primary"))
+    if total and page < total - 1:
+        nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"toppop_page_{page + 1}", style="primary"))
+    markup = InlineKeyboardMarkup([nav]) if nav else None
+    body = "\n".join(lines)
+    if isinstance(update_or_query, Update):
+        return await _safe_reply_text(update_or_query.effective_message, body, parse_mode="HTML", reply_markup=markup)
+    try:
+        return await update_or_query.edit_message_text(body, parse_mode="HTML", reply_markup=markup)
+    except Exception:
+        return None
+
+
+@restricted_command
+async def toppopular_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    return await render_toppopular_page(update, context, page=0)
 
 
 @restricted_command
@@ -9272,6 +9483,55 @@ Reply to a user's message and use:
                     print(f"Gift confirmation fallback failed: {type(send_error).__name__}: {send_error}")
             return await query.answer("Gift sent successfully!")
 
+    if data.startswith("popularvote_"):
+        try:
+            target_id = int(data.split("_", 1)[1])
+        except (TypeError, ValueError):
+            return await query.answer("❌ Vote target မမှန်ပါ။", show_alert=True)
+        voter_id = user.id
+        if voter_id == target_id:
+            return await query.answer("❌ ကိုယ့်ကိုယ်ကို Vote ပေးလို့မရပါ။", show_alert=True)
+        try:
+            async with db_pool.acquire() as conn:
+                async with conn.transaction():
+                    registered = await conn.fetchval(
+                        "SELECT 1 FROM popular_profiles WHERE user_id = $1 FOR UPDATE", target_id
+                    )
+                    if not registered:
+                        return await query.answer("❌ ဒီ User က Popular စာရင်းထဲ မရှိတော့ပါ။", show_alert=True)
+                    await conn.execute(
+                        "INSERT INTO users(user_id, name, username) VALUES($1, $2, $3) "
+                        "ON CONFLICT(user_id) DO NOTHING",
+                        voter_id, user.full_name or user.first_name or "User", user.username
+                    )
+                    voter_row = await conn.fetchrow(
+                        "SELECT coins FROM users WHERE user_id = $1 FOR UPDATE", voter_id
+                    )
+                    if not voter_row or int(voter_row['coins'] or 0) < 50:
+                        current = int(voter_row['coins'] or 0) if voter_row else 0
+                        return await query.answer(f"❌ Kachi မလုံလောက်ပါ။ လက်ကျန် {current:,} Kachi ရှိပါတယ်။", show_alert=True)
+                    await conn.execute("UPDATE users SET coins = coins - 50 WHERE user_id = $1", voter_id)
+                    await conn.execute(
+                        "UPDATE users SET coins = coins + 30 WHERE user_id = $1", target_id
+                    )
+                    await conn.execute(
+                        "INSERT INTO popular_votes(voter_id, target_id) VALUES($1, $2)", voter_id, target_id
+                    )
+        except Exception as vote_error:
+            print(f"Popular vote failed: {type(vote_error).__name__}: {vote_error}")
+            return await query.answer("❌ Vote မအောင်မြင်ပါ။ ခဏနေပြီး ပြန်ကြိုးစားပါ။", show_alert=True)
+        await query.answer("✅ Vote ပေးပြီးပါပြီ။ 50 Kachi ဖြတ်ပြီးပါပြီ။")
+        return await render_popular_profile(query, context, target_id)
+
+    if data.startswith("toppop_page_"):
+        try:
+            page = int(data.rsplit("_", 1)[1])
+        except (TypeError, ValueError):
+            return await query.answer("❌ Page မမှန်ပါ။", show_alert=True)
+        await render_toppopular_page(query, context, page=page)
+        await query.answer()
+        return
+
     if data.startswith("kfcpage_"):
         parts = data.split("_")
         page = int(parts[1])
@@ -9770,6 +10030,9 @@ def main():
     app.add_handler(CommandHandler("sendeg", sendeg_cmd))
     app.add_handler(CommandHandler("kc", check_kc_cmd))
     app.add_handler(CommandHandler("kfc", kfc_cmd))
+    app.add_handler(CommandHandler("popular", popular_cmd))
+    app.add_handler(CommandHandler("toppopular", toppopular_cmd))
+    app.add_handler(CommandHandler("pp", pp_cmd))
     app.add_handler(CommandHandler("fasthand", fasthand_cmd))
     app.add_handler(CommandHandler("kprofile", kprofile_cmd))
     app.add_handler(CommandHandler("khmode", khmode_cmd))
