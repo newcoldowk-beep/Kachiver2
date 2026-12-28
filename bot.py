@@ -5953,9 +5953,66 @@ async def _popular_profile_data(target_id: int):
     return profile, total_cards, int(rank or 1), rarity_rows, favorite, votes
 
 
-async def render_popular_profile(update_or_query, context: ContextTypes.DEFAULT_TYPE, target_id: int):
+async def _build_popular_profile_view(target_id: int, top_rank: int = None):
     data = await _popular_profile_data(target_id)
     if not data:
+        return None
+
+    profile, total_cards, rank, rarity_rows, favorite, votes = data
+    display_name = str(profile['name'] or 'User')
+    mention = get_mention(target_id, display_name)
+    username = str(profile['username'] or '').strip()
+    username_line = f"🔗 Username: <b>@{html.escape(username.lstrip('@'))}</b>\n" if username else ""
+    heading = (
+        f"🏆 <b>TOP POPULAR #{top_rank}</b>\n" if top_rank is not None
+        else "🌟 <b>POPULAR PROFILE</b>\n"
+    )
+    lines = [
+        heading.rstrip(),
+        "━━━━━━━━━━━━━━━━━━",
+        f"👤 {mention}",
+        username_line.rstrip() if username_line else "",
+        f"🌍 Global Rank: <b>#{rank}</b>",
+        f"🎴 Harem Total: <b>{total_cards:,}</b>",
+        "",
+        "❄️ <b>RARITY COLLECTION</b>",
+        "━━━━━━━━━━━━━━━━━━"
+    ]
+    lines = [line for line in lines if line is not None]
+    if rarity_rows:
+        for row in rarity_rows:
+            rarity = row['rarity']
+            # Use the configured Premium Rarity Emoji (global /rarity mapping)
+            # with the normal glyph only as a fallback.
+            lines.append(
+                f"{get_rarity_emoji_html(rarity)} <b>{html.escape(get_rarity_name(rarity))}</b>: "
+                f"<b>{int(row['total']):,}</b>"
+            )
+    else:
+        lines.append("No cards yet.")
+
+    if favorite:
+        fav_name = html.escape(str(favorite['name'] or 'Unknown'))
+        fav_id = html.escape(str(favorite['card_id']))
+        fav_text = f"{fav_name} (<code>{fav_id}</code>)"
+    else:
+        fav_text = "Not selected"
+    lines.extend([
+        "",
+        "━━━━━━━━━━━━━━━━━━",
+        f"💖 Favorite Card: {fav_text}",
+        f"❤️ Popular Vote: <b>{votes:,}</b>",
+        "🩸 Vote Cost: <b>50 Kachi</b>"
+    ])
+    markup = InlineKeyboardMarkup([[
+        InlineKeyboardButton("❤️ Vote · 50 Kachi", callback_data=f"popularvote_{target_id}", style="primary")
+    ]])
+    return "\n".join(line for line in lines if line != "" or True), markup
+
+
+async def render_popular_profile(update_or_query, context: ContextTypes.DEFAULT_TYPE, target_id: int):
+    view = await _build_popular_profile_view(target_id)
+    if not view:
         text = "❌ ဒီ User ကို Popular စာရင်းထဲ မထည့်ရသေးပါ။"
         if isinstance(update_or_query, Update):
             return await _safe_reply_text(update_or_query.effective_message, text)
@@ -5964,35 +6021,7 @@ async def render_popular_profile(update_or_query, context: ContextTypes.DEFAULT_
         except Exception:
             return None
 
-    profile, total_cards, rank, rarity_rows, favorite, votes = data
-    display_name = str(profile['name'] or 'User')
-    mention = get_mention(target_id, display_name)
-    lines = [
-        f"🌟 <b>Popular Profile</b>",
-        f"👤 {mention}",
-        f"🌍 Global Rank: <b>#{rank}</b>",
-        f"🎴 Harem Total: <b>{total_cards:,}</b>",
-        "",
-        "❄ <b>Rarity Collection</b>"
-    ]
-    if rarity_rows:
-        for row in rarity_rows:
-            rarity = row['rarity']
-            lines.append(f"{get_rarity_emoji_html(rarity)} {html.escape(get_rarity_name(rarity))}: <b>{int(row['total']):,}</b>")
-    else:
-        lines.append("No cards yet.")
-    if favorite:
-        fav_name = html.escape(str(favorite['name'] or 'Unknown'))
-        fav_id = html.escape(str(favorite['card_id']))
-        fav_text = f"{fav_name} (<code>{fav_id}</code>)"
-    else:
-        fav_text = "Not selected"
-    lines.extend(["", f"💖 Fav Card: {fav_text}", f"❤️ Popular Vote: <b>{votes:,}</b>", "🩸 Vote Cost: 50 Kachi"])
-    body = "\n".join(lines)
-    markup = InlineKeyboardMarkup([[
-        InlineKeyboardButton("Vote", callback_data=f"popularvote_{target_id}", style="primary")
-    ]])
-
+    body, markup = view
     if isinstance(update_or_query, Update):
         msg = update_or_query.effective_message
         try:
@@ -6062,46 +6091,63 @@ async def popular_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def render_toppopular_page(update_or_query, context: ContextTypes.DEFAULT_TYPE, page: int = 0):
-    # Show only the five highest-voted users, one user per screen.
-    # Next/Back changes the selected rank (1 through 5), not a five-user page.
+    # Only the five highest-voted profiles are shown, one profile per screen.
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(
-            """SELECT p.user_id, COALESCE(NULLIF(u.name, ''), 'User') AS name,
+            """SELECT p.user_id,
                       COUNT(v.vote_id)::BIGINT AS votes
                FROM popular_profiles p
-               LEFT JOIN users u ON u.user_id = p.user_id
                LEFT JOIN popular_votes v ON v.target_id = p.user_id
-               GROUP BY p.user_id, u.name, p.registered_at
+               GROUP BY p.user_id, p.registered_at
                ORDER BY votes DESC, p.registered_at ASC, p.user_id ASC
                LIMIT 5"""
         )
 
     total = len(rows)
-    if total:
-        page = max(0, min(int(page), total - 1))
-        row = rows[page]
-        lines = [
-            f"🏆 <b>Top Popular</b> ({page + 1}/{total})",
-            "",
-            f"<b>#{page + 1}</b> {get_mention(int(row['user_id']), str(row['name']))}",
-            f"❤️ Popular Vote: <b>{int(row['votes']):,}</b>"
-        ]
+    if not total:
+        body = "🏆 <b>TOP 5 POPULAR</b>\n━━━━━━━━━━━━━━━━━━\nPopular စာရင်း မရှိသေးပါ။"
+        markup = None
     else:
-        page = 0
-        lines = ["🏆 <b>Top Popular</b>", "", "Popular စာရင်း မရှိသေးပါ။"]
+        page = max(0, min(int(page), total - 1))
+        target_id = int(rows[page]['user_id'])
+        view = await _build_popular_profile_view(target_id, top_rank=page + 1)
+        if view:
+            body, _vote_markup = view
+        else:
+            body = f"🏆 <b>TOP POPULAR #{page + 1}</b>\nProfile data မရရှိနိုင်ပါ။"
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("◀️ Back", callback_data=f"toppop_page_{page - 1}", style="primary"))
+        if page < total - 1:
+            nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"toppop_page_{page + 1}", style="primary"))
+        vote_button = InlineKeyboardButton("❤️ Vote · 50 Kachi", callback_data=f"popularvote_{target_id}", style="success")
+        keyboard = [ [vote_button] ]
+        if nav:
+            keyboard.append(nav)
+        markup = InlineKeyboardMarkup(keyboard)
 
-    nav = []
-    if page > 0:
-        nav.append(InlineKeyboardButton("◀️ Back", callback_data=f"toppop_page_{page - 1}", style="primary"))
-    if total and page < total - 1:
-        nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"toppop_page_{page + 1}", style="primary"))
-    markup = InlineKeyboardMarkup([nav]) if nav else None
-    body = "\n".join(lines)
     if isinstance(update_or_query, Update):
-        return await _safe_reply_text(update_or_query.effective_message, body, parse_mode="HTML", reply_markup=markup)
+        msg = update_or_query.effective_message
+        if total:
+            target_id = int(rows[page]['user_id'])
+            try:
+                photos = await context.bot.get_user_profile_photos(target_id, limit=1)
+                if photos and photos.photos:
+                    return await _safe_reply_photo(
+                        msg, photo=photos.photos[0][-1].file_id, caption=body,
+                        parse_mode="HTML", reply_markup=markup
+                    )
+            except Exception as photo_error:
+                print(f"Top Popular photo unavailable for {target_id}: {type(photo_error).__name__}: {photo_error}")
+        return await _safe_reply_text(msg, body, parse_mode="HTML", reply_markup=markup)
+
+    query = update_or_query
     try:
-        return await update_or_query.edit_message_text(body, parse_mode="HTML", reply_markup=markup)
-    except Exception:
+        if query.message and query.message.photo:
+            return await query.edit_message_caption(caption=body, parse_mode="HTML", reply_markup=markup)
+        return await query.edit_message_text(body, parse_mode="HTML", reply_markup=markup)
+    except Exception as edit_error:
+        print(f"Top Popular update failed: {type(edit_error).__name__}: {edit_error}")
         return None
 
 
