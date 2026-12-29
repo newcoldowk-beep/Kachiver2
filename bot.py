@@ -310,7 +310,11 @@ def _apply_custom_emoji_replacements(value):
     if not isinstance(value, str) or not value:
         return value
 
-    mapping = dict(_RARITY_EMOJI_REPLACEMENTS)
+    # Rarity mappings are deliberately NOT applied globally here. They are
+    # rendered only by get_rarity_emoji_html() at actual rarity display sites.
+    # This prevents a glyph such as 💮 in unrelated text/buttons from changing.
+    # /change remains command-scoped; /d and /g remain limited to their scopes.
+    mapping = {}
     command = _EMOJI_COMMAND.get()
     if command:
         mapping.update(_COMMAND_EMOJI_REPLACEMENTS.get(command, {}))
@@ -1354,13 +1358,13 @@ def get_rarity_emoji_html(r):
 
     # /change rules are scoped to the active command. KFC previously ignored
     # its own saved rule here and only checked the global /rarity mapping.
-    command = _EMOJI_COMMAND.get()
-    command_mapping = _COMMAND_EMOJI_REPLACEMENTS.get(command, {}) if command else {}
-    emoji_id = _lookup_emoji_replacement(command_mapping, fallback)
-
-    # Global /rarity remains the fallback for every command, including KFC.
+    # The latest global /rarity mapping is authoritative for every command.
+    # A previous command-specific /change rule must not mask a newer rarity ID.
+    emoji_id = _lookup_emoji_replacement(_RARITY_EMOJI_REPLACEMENTS, fallback)
     if not emoji_id:
-        emoji_id = _lookup_emoji_replacement(_RARITY_EMOJI_REPLACEMENTS, fallback)
+        command = _EMOJI_COMMAND.get()
+        command_mapping = _COMMAND_EMOJI_REPLACEMENTS.get(command, {}) if command else {}
+        emoji_id = _lookup_emoji_replacement(command_mapping, fallback)
 
     return _render_emoji_replacement(emoji_id, fallback) if emoji_id else fallback
 
@@ -2257,7 +2261,7 @@ async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"🦧 Congratulations, {display_name} You Got A New Characters in Pre 💥\n"
                     f"🗾 {card.get('name') or 'Unknown'}\n"
                     f"🔭 {card.get('card_id') or 'N/A'}\n"
-                    f"🧣 RARITY - {rarity_emoji} · {get_rarity_name(r)}\n"
+                    f"🧣 RARITY - {get_rarity_emoji(r)} · {get_rarity_name(r)}\n"
                     f"🎬 {col_name}\n"
                     f"🎒 Kachi Value - {coin_value}   🌍 Global Drops - {global_drop_count}"
                 ),
@@ -2593,11 +2597,11 @@ async def lock_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
 async def send_character_spawn(context, chat_id, card, reply_to_message_id=None):
-    rarity_emoji = get_rarity_emoji(card.get('rarity') or 'Ten')
+    rarity_emoji = get_rarity_emoji_html(card.get('rarity') or 'Ten')
     caption = (
         f"{rarity_emoji} Kachi Character Has Spawned In The Chat 🍁\n\n"
         "𝙵ᴀsᴛ ᴛᴏ ᴄᴀᴛᴄʜ ᴛʜɪs ᴄʜᴀʀᴀᴄᴛᴇʀ ғᴏʀ ʏᴏᴜʀ ʜᴀʀᴇᴍ /mm ɴᴀᴍᴇ\n\n"
-        "Learn📚"
+        "ကဒ်ကောက်နည်း📚"
     )
     try:
         bot_username = getattr(context.bot, "username", None)
@@ -2605,8 +2609,8 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None)
             bot_username = (await context.bot.get_me()).username
         learn_url = f"https://t.me/{bot_username}?start=guide"
         caption = caption.replace(
-            "Learn📚",
-            f'<a href="{html.escape(learn_url, quote=True)}">Learn📚</a>'
+            "ကဒ်ကောက်နည်း📚",
+            f'<a href="{html.escape(learn_url, quote=True)}">ကဒ်ကောက်နည်း📚</a>'
         )
         emoji_token = _EMOJI_COMMAND.set("d")
         try:
@@ -3008,7 +3012,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as progress_error:
         print(f"Catch collection progress unavailable: {type(progress_error).__name__}: {progress_error}")
     collection_label = f"{collection} ({collection_count}/{collection_total})"
-    rarity_emoji = get_rarity_emoji(card.get('rarity', 'Ten'))
+    rarity_emoji = get_rarity_emoji_html(card.get('rarity', 'Ten'))
     catch_text = (
         f"🦃 Congratulations , {get_mention(user.id, user.first_name)} You got A new Character 🧔\n\n"
         f"{html.escape(str(card.get('name') or 'Unknown'))}\n"
@@ -3068,7 +3072,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Post a separate Main Group announcement only for Supreme and Cataphract catches.
     if card.get('rarity') in ('Beyond', 'Kryora'):
         try:
-            rarity_emoji = get_rarity_emoji(card.get('rarity'))
+            rarity_emoji = get_rarity_emoji_html(card.get('rarity'))
             winner_mention = get_mention(user.id, user.first_name)
             spawned_timestamp = float(drop.get('expires_at') or time.time()) - 180
             drop_time = (
@@ -3808,7 +3812,7 @@ async def kprofile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "",
     ]
     for rarity, emoji, label in rarity_order:
-        lines.append(f"❂ <i>Rarity</i> {emoji} : {label} - {rarity_counts.get(rarity, 0)}")
+        lines.append(f"❂ <i>Rarity</i> {get_rarity_emoji_html(rarity)} : {label} - {rarity_counts.get(rarity, 0)}")
     lines.extend([
         "━━━━━━━━━━━━━━━━━━",
         "",
@@ -3909,7 +3913,7 @@ async def check_user_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cards_info_list = []
     for c in user_card_rows[:5]:
         count_str = f" ({c['amount']}x)" if c['amount'] > 1 else ""
-        rarity_emoji = get_rarity_emoji(c.get('rarity'))
+        rarity_emoji = get_rarity_emoji_html(c.get('rarity'))
         cards_info_list.append(f"{rarity_emoji} {c['name']} ( <code>{c['card_id']}</code> ){count_str}")
 
     cards_info = "\n".join(cards_info_list) if cards_info_list else "<i>No cards yet.</i>"
@@ -5673,7 +5677,7 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
         content_blocks.append(f"🍀<b>{html.escape(clean_col_name)}</b> ({owned_in_collection}/{total_in_collection})")
         content_blocks.append("---------")
         for c in cards_in_col:
-            r_emoji = get_rarity_emoji(c.get('rarity'))
+            r_emoji = get_rarity_emoji_html(c.get('rarity'))
             count_str = f"({c['amount']}x)" if c['amount'] > 1 else "(1x)"
             row_text = f"{html.escape(str(c['card_id']))}|{r_emoji}|{html.escape(c['name'] or '')} {count_str}"
             content_blocks.append(f"<blockquote>{row_text}</blockquote>")
@@ -5969,45 +5973,54 @@ async def _build_popular_profile_view(target_id: int, top_rank: int = None):
     )
     lines = [
         heading.rstrip(),
-        "━━━━━━━━━━━━━━━━━━",
-        f"👤 {mention}",
+        "╭━━━━━━━━━━━━━━━━━━╮",
+        f"👤 <b>{mention}</b>",
         username_line.rstrip() if username_line else "",
-        f"🌍 Global Rank: <b>#{rank}</b>",
-        f"🎴 Harem Total: <b>{total_cards:,}</b>",
+        f"🌐 Global Rank  <b>#{rank}</b>",
+        f"🎴 Harem Total  <b>{total_cards:,}</b>",
+        "╰━━━━━━━━━━━━━━━━━━╯",
         "",
         "❄️ <b>RARITY COLLECTION</b>",
-        "━━━━━━━━━━━━━━━━━━"
+        "┏━━━━━━━━━━━━━━━━━━┓"
     ]
     lines = [line for line in lines if line is not None]
     if rarity_rows:
         for row in rarity_rows:
             rarity = row['rarity']
-            # Use the configured Premium Rarity Emoji (global /rarity mapping)
-            # with the normal glyph only as a fallback.
+            # Build the Premium Emoji markup from the current /rarity mapping,
+            # then run the complete profile through the outgoing replacement layer.
+            rarity_icon = get_rarity_emoji_html(rarity)
             lines.append(
-                f"{get_rarity_emoji_html(rarity)} <b>{html.escape(get_rarity_name(rarity))}</b>: "
-                f"<b>{int(row['total']):,}</b>"
+                f"┃ {rarity_icon} <b>{html.escape(get_rarity_name(rarity))}</b>"
+                f"  <b>{int(row['total']):,}</b>"
             )
     else:
-        lines.append("No cards yet.")
+        lines.append("┃ No cards yet.")
+    lines.append("┗━━━━━━━━━━━━━━━━━━┛")
 
     if favorite:
         fav_name = html.escape(str(favorite['name'] or 'Unknown'))
         fav_id = html.escape(str(favorite['card_id']))
-        fav_text = f"{fav_name} (<code>{fav_id}</code>)"
+        fav_text = f"{fav_name} <code>#{fav_id}</code>"
     else:
         fav_text = "Not selected"
     lines.extend([
         "",
-        "━━━━━━━━━━━━━━━━━━",
-        f"💖 Favorite Card: {fav_text}",
-        f"❤️ Popular Vote: <b>{votes:,}</b>",
-        "🩸 Vote Cost: <b>50 Kachi</b>"
+        "💗 <b>FAVOURITE CHARACTER</b>",
+        f"✦ {fav_text}",
+        "",
+        "╭━━━━━━━━━━━━━━━━━━╮",
+        f"❤️ Popular Votes  <b>{votes:,}</b>",
+        "🪙 Vote Cost  <b>50 Kachi</b>",
+        "╰━━━━━━━━━━━━━━━━━━╯"
     ])
     markup = InlineKeyboardMarkup([[
-        InlineKeyboardButton("❤️ Vote · 50 Kachi", callback_data=f"popularvote_{target_id}", style="primary")
+        InlineKeyboardButton("❤️  VOTE · 50 KACHI", callback_data=f"popularvote_{target_id}", style="primary")
     ]])
-    return "\n".join(line for line in lines if line != "" or True), markup
+    body = "\n".join(lines)
+    # Apply the persisted global /rarity rules here as well as in the Bot send wrapper.
+    body = _apply_custom_emoji_replacements(body)
+    return body, markup
 
 
 async def render_popular_profile(update_or_query, context: ContextTypes.DEFAULT_TYPE, target_id: int):
@@ -6113,8 +6126,14 @@ async def render_toppopular_page(update_or_query, context: ContextTypes.DEFAULT_
         view = await _build_popular_profile_view(target_id, top_rank=page + 1)
         if view:
             body, _vote_markup = view
+            body = body.replace(
+                f"🏆 <b>TOP POPULAR #{page + 1}</b>",
+                f"🏆 <b>TOP 5 POPULAR</b>\n<code>RANK {page + 1} / {total}</code>",
+                1
+            )
+            body = _apply_custom_emoji_replacements(body)
         else:
-            body = f"🏆 <b>TOP POPULAR #{page + 1}</b>\nProfile data မရရှိနိုင်ပါ။"
+            body = f"🏆 <b>TOP 5 POPULAR</b>\n<code>RANK {page + 1} / {total}</code>\nProfile data မရရှိနိုင်ပါ။"
         nav = []
         if page > 0:
             nav.append(InlineKeyboardButton("◀️ Back", callback_data=f"toppop_page_{page - 1}", style="primary"))
@@ -6921,7 +6940,7 @@ async def render_ncll_page(target, page: int = 0):
     for card in cards:
         lines.append(
             f"🆔 <code>{html.escape(str(card['card_id']))}</code> | "
-            f"{get_rarity_emoji(card['rarity'])} {html.escape(card['name'] or 'Unknown')}"
+            f"{get_rarity_emoji_html(card['rarity'])} {html.escape(card['name'] or 'Unknown')}"
         )
     if not cards:
         lines.append("✅ Collection မထည့်ရသေးတဲ့ Card မရှိပါ။")
@@ -7003,7 +7022,7 @@ async def render_seelock_page(update_or_query, context: ContextTypes.DEFAULT_TYP
     async with db_pool.acquire() as conn:
         for idx, c in enumerate(current_page_cards, start=start_idx + 1):
             r = c.get('rarity', 'Yugen')
-            r_emoji = get_rarity_emoji(r)
+            r_emoji = get_rarity_emoji_html(r)
             lock_str = "🔒 LOCKED" if c.get('is_locked') else "🔓 UNLOCKED"
             total_drops = await conn.fetchval("SELECT COALESCE(SUM(amount), 0) FROM user_cards WHERE card_id = $1", c['card_id'])
             card_text_list.append(f"{idx}. {r_emoji} {c['name']} (ID: <code>{c['card_id']}</code>) | {lock_str} | Drops: {total_drops}")
@@ -7056,7 +7075,7 @@ async def render_cardlist_page(update_or_query, context: ContextTypes.DEFAULT_TY
     for idx, c in enumerate(current_page_cards, start=start_idx + 1):
         type_emoji = "🖼" if c['type'] == 'photo' else "🎥"
         r = c.get('rarity', 'Ten')
-        r_emoji = get_rarity_emoji(r)
+        r_emoji = get_rarity_emoji_html(r)
         lock_status = " 🔒[LOCKED]" if c.get('is_locked') else ""
         col_name = c.get('collection') or "—"
         card_text_list.append(f"{idx}. {r_emoji} {c['name']} (ID: <code>{c['card_id']}</code>) [{type_emoji} {c['type'].upper()}]{lock_status}\n     └ {col_name}")
@@ -7148,7 +7167,7 @@ async def render_collection_cards_page(target, collection_index: int, page: int,
         lines.append(
             f"{index}. <b>{html.escape(card['name'] or 'Unknown')}</b>\n"
             f"   🆔 <code>{html.escape(str(card['card_id']))}</code>\n"
-            f"   {get_rarity_emoji(rarity)} {html.escape(get_rarity_display(rarity))}"
+            f"   {get_rarity_emoji_html(rarity)} {html.escape(get_rarity_display(rarity))}"
         )
     if not cards:
         lines.append("ဒီ Collection ထဲမှာ ကဒ်မရှိပါ။")
@@ -7247,14 +7266,15 @@ async def card_detail_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 <b>🧊{html.escape(str(col_name))}</b>
 <code>{html.escape(card['card_id'])}</code> - <b>{html.escape(card['name'] or 'Unknown')}</b>
-[ {get_rarity_emoji(r)} · <b>{html.escape(get_rarity_name(r))}</b> ]
+[ {get_rarity_emoji_html(r)} · <b>{html.escape(get_rarity_name(r))}</b> ]
 
 🌍 GLOBAL DROP - {global_drop_count}
 
-TOP 10 OWNERS OF THIS CHARACTER !
-{owners_str}
+❀ USER SELL PRICE
+💰 {coin_value} Kachi{lock_str}
 
-❀ User Sell Price - {coin_value} Kachi{lock_str}"""
+🏆 TOP 10 OWNERS OF THIS CHARACTER
+{owners_str}"""
 
     is_video = (card['type'] == 'video') or (str(card['file_id']).startswith("BAA"))
 
